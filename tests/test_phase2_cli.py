@@ -1,0 +1,312 @@
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
+import pytest
+import typer
+from typer.testing import CliRunner
+
+from workforce import cli
+from workforce.config import WorkforceConfig
+from workforce.database import Database
+from workforce.schemas import ApprovalRequest, Task, TaskStatus, WorkflowStatus
+
+
+class ReadyModel:
+    def available(self):
+        return True, "ready"
+
+    def for_run(self, config):
+        return self
+
+
+@pytest.fixture
+def setup_cli(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+    state = tmp_path / "state"
+    config = WorkforceConfig(project_path=repo, state_dir=state)
+    db_path = state / "workforce.sqlite3"
+    monkeypatch.setattr(cli, "services", lambda: (config, Database(db_path), ReadyModel()))
+    return CliRunner(), config, db_path
+
+
+def add_approval(db, *, status=TaskStatus.APPROVAL, actions=("manual_qa_verification",)):
+    task = Task(title="Review me", description="test", status=status)
+    db.save_task(task)
+    for action in actions:
+        db.save_approval(ApprovalRequest(task_id=task.id, action=action))
+    return task
+
+
+def test_approve_records_manual_qa_only_without_completion_or_merge(setup_cli):
+    runner, config, path = setup_cli
+    db = Database(path)
+    task = add_approval(db, actions=("manual_qa_verification", "manual_qa_verification"))
+    result = runner.invoke(cli.app, ["approve", task.id])
+    assert result.exit_code == 0, result.output
+    reopened = Database(path)
+    saved = reopened.get_task(task.id)
+    assert saved.status == TaskStatus.FAILED
+    assert "unverified" in saved.error
+    assert {a["decision"] for a in reopened.approvals_for_task(task.id)} == {"approved"}
+    assert reopened.recent_events()[0]["kind"] == "human_approval"
+    assert "No merge" in result.output
+    assert not (config.state_dir / "worktrees").exists()
+    assert runner.invoke(cli.app, ["approve", task.id]).exit_code != 0
+
+
+@pytest.mark.parametrize("action", ["git_push", "unknown"])
+def test_approve_rejects_non_manual_and_mixed_actions_without_mutation(setup_cli, action):
+    runner, _, path = setup_cli
+    db = Database(path)
+    task = add_approval(db, actions=("manual_qa_verification", action))
+    result = runner.invoke(cli.app, ["approve", task.id])
+    assert result.exit_code != 0
+    assert Database(path).get_task(task.id).status == TaskStatus.APPROVAL
+    assert {a["decision"] for a in db.approvals_for_task(task.id)} == {"pending"}
+    assert not db.recent_events()
+
+
+@pytest.mark.parametrize("status", [TaskStatus.COMPLETED, TaskStatus.RUNNING, TaskStatus.FAILED])
+def test_approve_cannot_overwrite_non_approval_task(setup_cli, status):
+    runner, _, path = setup_cli
+    db = Database(path)
+    task = add_approval(db, status=status)
+    result = runner.invoke(cli.app, ["approve", task.id])
+    assert result.exit_code != 0
+    assert db.get_task(task.id).status == status
+    assert db.approvals_for_task(task.id)[0]["decision"] == "pending"
+
+
+@pytest.mark.parametrize("command", ["approve", "reject"])
+def test_approval_decisions_blocked_while_workflow_is_active(setup_cli, command):
+    runner, _, path = setup_cli
+    db = Database(path)
+    task = add_approval(db)
+    run, token = db.acquire_run("still executing")
+    result = runner.invoke(cli.app, [command, task.id])
+    assert result.exit_code != 0
+    assert db.get_task(task.id).status == TaskStatus.APPROVAL
+    assert db.approvals_for_task(task.id)[0]["decision"] == "pending"
+    db.finalize_run(run.id, token, WorkflowStatus.FAILED)
+
+
+def test_reject_requires_pending_approval_and_never_rewrites_completed_task(setup_cli):
+    runner, _, path = setup_cli
+    db = Database(path)
+    task = Task(title="Finished", description="test", status=TaskStatus.COMPLETED)
+    db.save_task(task)
+    result = runner.invoke(cli.app, ["reject", task.id])
+    assert result.exit_code != 0
+    assert db.get_task(task.id).status == TaskStatus.COMPLETED
+    assert not db.recent_events()
+
+
+def test_reject_pending_approval_is_persistent_and_not_repeatable(setup_cli):
+    runner, _, path = setup_cli
+    db = Database(path)
+    task = add_approval(db)
+    result = runner.invoke(cli.app, ["reject", task.id])
+    assert result.exit_code == 0, result.output
+    reopened = Database(path)
+    assert reopened.get_task(task.id).status == TaskStatus.REJECTED
+    assert reopened.approvals_for_task(task.id)[0]["decision"] == "rejected"
+    assert reopened.recent_events()[0]["kind"] == "human_rejection"
+    assert runner.invoke(cli.app, ["reject", task.id]).exit_code != 0
+
+
+def test_real_run_fails_closed_at_isolation_gate_and_persists(setup_cli):
+    runner, config, path = setup_cli
+    result = runner.invoke(cli.app, ["run", "Do not execute repository code"])
+    assert result.exit_code != 0
+    db = Database(path)
+    run = db.latest_run()
+    assert run.status == WorkflowStatus.FAILED
+    assert "validated isolation backend" in run.error
+    assert run.finished_at is not None
+    assert db.active_run() is None
+    assert not db.list_tasks()
+    assert not (config.state_dir / "worktrees").exists()
+    assert "workflow_error" in runner.invoke(cli.app, ["report"]).output
+    status = runner.invoke(cli.app, ["status"])
+    assert status.exit_code == 0 and run.id in status.output and "failed" in status.output
+
+
+def test_status_counts_accepted_and_approval_tasks_as_pending(setup_cli):
+    runner, _, path = setup_cli
+    db = Database(path)
+    for status in (TaskStatus.ACCEPTED, TaskStatus.APPROVAL):
+        db.save_task(Task(title=str(status), description="test", status=status))
+    result = runner.invoke(cli.app, ["status"])
+    assert result.exit_code == 0
+    assert "Pending tasks" in result.output
+    assert "│ 2 " in result.output
+
+
+def test_missing_project_reports_user_error_without_acquiring_run(setup_cli):
+    runner, config, path = setup_cli
+    config.project_path = config.project_path / "missing"
+    result = runner.invoke(cli.app, ["run", "objective"])
+    assert result.exit_code == 2
+    assert "project_path" in result.output
+    assert Database(path).latest_run() is None
+
+
+def test_invalid_config_value_is_a_cli_error_without_saving(tmp_path, monkeypatch):
+    config_path = tmp_path / "config.toml"
+    monkeypatch.setattr(WorkforceConfig, "load", classmethod(lambda cls: WorkforceConfig()))
+    original_save = WorkforceConfig.save
+    monkeypatch.setattr(WorkforceConfig, "save", lambda self: original_save(self, config_path))
+    result = CliRunner().invoke(cli.app, ["config", "set", "max_concurrency", "99"])
+    assert result.exit_code == 2
+    assert "max_concurrency" in result.output
+    assert not config_path.exists()
+
+
+def test_config_round_trip_and_reject_unknown_key(tmp_path, monkeypatch):
+    config_path = tmp_path / "config.toml"
+    load, save = WorkforceConfig.load.__func__, WorkforceConfig.save
+    monkeypatch.setattr(WorkforceConfig, "load", classmethod(lambda cls: load(cls, config_path)))
+    monkeypatch.setattr(WorkforceConfig, "save", lambda self: save(self, config_path))
+    runner = CliRunner()
+    result = runner.invoke(cli.app, ["config", "set", "max_concurrency", "3"])
+    assert result.exit_code == 0, result.output
+    assert load(WorkforceConfig, config_path).max_concurrency == 3
+    before = config_path.read_bytes()
+    assert runner.invoke(cli.app, ["config", "set", "missing_field", "1"]).exit_code == 2
+    assert config_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("command", ["approve", "reject"])
+def test_unknown_task_is_rejected_without_audit_event(setup_cli, command):
+    runner, _, path = setup_cli
+    result = runner.invoke(cli.app, [command, "unknown-task"])
+    assert result.exit_code == 2
+    assert not Database(path).recent_events()
+
+
+@pytest.mark.parametrize("command", ["approve", "reject"])
+def test_approval_transaction_rolls_back_if_event_insert_fails(setup_cli, command):
+    runner, _, path = setup_cli
+    db = Database(path)
+    task = add_approval(db)
+    with db.connect() as connection:
+        connection.execute("""CREATE TRIGGER fail_approval_event BEFORE INSERT ON events
+                            BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END""")
+    result = runner.invoke(cli.app, [command, task.id])
+    assert result.exit_code != 0
+    reopened = Database(path)
+    assert reopened.get_task(task.id).status == TaskStatus.APPROVAL
+    assert reopened.approvals_for_task(task.id)[0]["decision"] == "pending"
+    assert not reopened.recent_events()
+
+
+def test_competing_approval_decisions_have_one_winner(setup_cli):
+    _, _, path = setup_cli
+    db = Database(path)
+    task = add_approval(db)
+    barrier = Barrier(2)
+
+    def decide(decision):
+        barrier.wait()
+        try:
+            cli._decide_task_approvals(Database(path), task.id, decision)
+            return decision
+        except typer.BadParameter:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = list(executor.map(decide, ("approved", "rejected")))
+    winners = [outcome for outcome in outcomes if outcome is not None]
+    assert len(winners) == 1
+    reopened = Database(path)
+    assert reopened.approvals_for_task(task.id)[0]["decision"] == winners[0]
+    assert reopened.get_task(task.id).status == (
+        TaskStatus.FAILED if winners[0] == "approved" else TaskStatus.REJECTED
+    )
+    assert len(reopened.recent_events()) == 1
+
+
+def test_model_unavailable_does_not_acquire_a_run(setup_cli, monkeypatch):
+    runner, config, path = setup_cli
+
+    class UnavailableModel:
+        def available(self):
+            return False, "model unavailable"
+
+    monkeypatch.setattr(cli, "services", lambda: (config, Database(path), UnavailableModel()))
+    assert runner.invoke(cli.app, ["start"]).exit_code == 1
+    assert runner.invoke(cli.app, ["health"]).exit_code == 1
+    result = runner.invoke(cli.app, ["run", "objective"])
+    assert result.exit_code == 1 and "model unavailable" in result.output
+    assert Database(path).latest_run() is None
+
+
+def test_stop_and_recovery_persist_across_cli_invocations(setup_cli):
+    runner, _, path = setup_cli
+    db = Database(path)
+    run, token = db.acquire_run("locked")
+    busy = runner.invoke(cli.app, ["run", "second"])
+    assert busy.exit_code == 1 and run.id in busy.output
+    assert runner.invoke(cli.app, ["stop"]).exit_code == 0
+    assert Database(path).get_run(run.id).cancellation_requested
+    assert runner.invoke(cli.app, ["recover", "wrong"], input="y\n").exit_code != 0
+    assert runner.invoke(cli.app, ["recover", run.id], input="n\n").exit_code != 0
+    assert Database(path).active_run().id == run.id
+    assert runner.invoke(cli.app, ["recover", run.id], input="y\n").exit_code == 0
+    assert Database(path).get_run(run.id).status == WorkflowStatus.ABANDONED
+    from workforce.database import RunNotActive
+    with pytest.raises(RunNotActive):
+        Database(path).finalize_run(run.id, token, WorkflowStatus.COMPLETED)
+    assert Database(path).active_run() is None
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected_status", "exit_code"),
+    [
+        ({"results": [{"status": "completed"}], "report": "verified"}, WorkflowStatus.COMPLETED, 0),
+        ({"results": [{"status": "approval"}], "report": "needs review"}, WorkflowStatus.FAILED, 1),
+        ({"results": [{"status": "failed"}], "report": "failed"}, WorkflowStatus.FAILED, 1),
+        ({"cancelled": True, "report": "cancelled"}, WorkflowStatus.CANCELLED, 0),
+    ],
+)
+def test_cli_persists_mocked_graph_outcomes(setup_cli, monkeypatch, outcome, expected_status, exit_code):
+    # This tests CLI bookkeeping only, not repository execution or sandbox acceptance.
+    runner, _, path = setup_cli
+
+    class Graph:
+        def __init__(self, *args):
+            pass
+
+        def invoke(self, objective):
+            return outcome
+
+    monkeypatch.setattr(cli, "WorkforceGraph", Graph)
+    result = runner.invoke(cli.app, ["run", "objective"])
+    assert result.exit_code == exit_code, result.output
+    db = Database(path)
+    run = db.latest_run()
+    assert run.status == expected_status
+    assert run.report == outcome["report"]
+    assert run.finished_at is not None and db.active_run() is None
+    if expected_status == WorkflowStatus.FAILED:
+        assert "did not complete" in run.error
+
+
+def test_missing_graph_results_must_not_claim_completion(setup_cli, monkeypatch):
+    # Mocked graph tests bookkeeping, not isolation or acceptance of a real run.
+    runner, _, path = setup_cli
+
+    class Graph:
+        def __init__(self, *args):
+            pass
+
+        def invoke(self, objective):
+            return {"report": "no task evidence"}
+
+    monkeypatch.setattr(cli, "WorkforceGraph", Graph)
+    result = runner.invoke(cli.app, ["run", "objective"])
+    assert result.exit_code != 0
+    assert Database(path).latest_run().status == WorkflowStatus.FAILED

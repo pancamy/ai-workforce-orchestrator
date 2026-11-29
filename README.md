@@ -1,6 +1,6 @@
 # Local AI Workforce
 
-A local-first software engineering workforce prototype for authorized repositories. The CLI uses Ollama for real inference, LangGraph for orchestration, SQLite for persistent work state, and isolated Git worktrees for agent edits. This repository implements the Workforce platform only; StockMindAI was not inspected or changed. **Phase 1 is not complete or safe for unattended use on real projects.** See the [Phase 1 core report](docs/reports/PHASE_1_CORE_REPORT.md).
+A local-first software engineering workforce prototype. The CLI uses Ollama, LangGraph and SQLite. **Repository execution is disabled until a validated sandbox is implemented; Git worktrees alone are not a sandbox.** This repository implements the Workforce platform only; StockMindAI was not inspected or changed. Phase 1 is not complete or safe for unattended use on real projects. See the [Phase 1 core report](docs/reports/PHASE_1_CORE_REPORT.md).
 
 ## Requirements
 
@@ -15,19 +15,19 @@ A local-first software engineering workforce prototype for authorized repositori
 3. From this directory, create a Python 3.11+ virtual environment, activate it, and install with `python -m pip install -e '.[dev]'`.
 4. Check `workforce start` and `workforce employees`.
 5. Set the project connector only to a disposable Git repository created for testing. Do not connect a real project until the security limitations are addressed.
-6. Configure `allow_git=true`, `allow_write=true`, and `allow_tests=true` only after reviewing the [security guide](docs/reference/SECURITY.md). Defaults are deny.
+6. Review the [security guide](docs/reference/SECURITY.md). Enabling Git or tests in configuration does not bypass the execution safety gate.
 
 ## CLI
 
 - `workforce start` checks Ollama/model availability and initializes local state.
 - `workforce status`, `health`, `employees`, `tasks`, `report` show readiness and persisted state.
-- `workforce run "..."` asks the Director to plan, delegates tasks, runs isolated worktrees, review, and QA.
+- `workforce run "..."` currently fails closed before planning because a validated isolation backend is unavailable.
 - `workforce approve TASK_ID` / `reject TASK_ID` records a human decision.
 - `workforce config` shows configuration; `workforce config set FIELD VALUE` changes a setting.
-- `workforce stop` reports that synchronous CLI execution has no background daemon to stop.
+- `workforce stop` requests cooperative cancellation; an in-progress blocking call is not interrupted. `workforce recover RUN_ID` manually abandons a run after the operator verifies its process and children have stopped; it does not resume a workflow.
 
-See the [documentation index](docs/README.md) for [installation](docs/guides/INSTALLATION.md), [operations](docs/guides/OPERATIONS.md), [architecture](docs/reference/ARCHITECTURE.md), [security](docs/reference/SECURITY.md), and project reports.
+See the [documentation index](docs/README.md) for installation, CLI, model configuration, employee roster, architecture, security and the [Phase 2 acceptance report](docs/reports/FINAL_ACCEPTANCE_REPORT.md). The acceptance decision is **NOT READY**.
 
 ## Verification
 
-Run `pytest`. Tests use fake model providers only in tests; the production path uses the configured local Ollama server. A synthetic live inference succeeded, but a live autonomous end-to-end run has not been verified. See the [Phase 1 report](docs/reports/PHASE_1_CORE_REPORT.md) for test results and outstanding risks.
+Run `pytest`. Some tests deliberately mock the safety gate for trusted disposable repositories; these tests do not demonstrate sandbox isolation. The production path uses the configured local Ollama server. Live autonomous end-to-end execution has not been verified. See the [Phase 1 report](docs/reports/PHASE_1_CORE_REPORT.md).

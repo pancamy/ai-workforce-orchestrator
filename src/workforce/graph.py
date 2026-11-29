@@ -5,6 +5,7 @@ from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
+from workforce import isolation
 from workforce.agent import EmployeeAgent
 from workforce.connector import ProjectConnector
 from workforce.database import Database
@@ -22,6 +23,10 @@ class WorkflowState(TypedDict, total=False):
     report: str
 
 
+class WorkflowCancelled(Exception):
+    """Cooperative cancellation acknowledged at a workflow boundary."""
+
+
 class WorkforceGraph:
     def __init__(self, director: Director, model: ModelProvider, connector: ProjectConnector,
                  database: Database, worktree_root, max_steps: int, max_revisions: int):
@@ -32,6 +37,8 @@ class WorkforceGraph:
         self.worktree_root = worktree_root
         self.max_steps = max_steps
         self.max_revisions = max_revisions
+        self.run_id: str | None = None
+        self._tasks: list[Task] = []
         graph = StateGraph(WorkflowState)
         graph.add_node("plan", self._plan)
         graph.add_node("execute", self._execute)
@@ -47,16 +54,37 @@ class WorkforceGraph:
         self.compiled = graph.compile()
 
     def invoke(self, objective: str) -> dict:
-        return self.compiled.invoke({"objective": objective, "results": []})
+        isolation.require_isolated_execution()
+        self._tasks = []
+        try:
+            self._check_cancelled()
+            return self.compiled.invoke({"objective": objective, "results": []})
+        except WorkflowCancelled:
+            for task in self._tasks:
+                if task.status in (TaskStatus.PENDING, TaskStatus.ACCEPTED, TaskStatus.RUNNING, TaskStatus.REVIEW):
+                    task.status = TaskStatus.CANCELLED
+                    task.error = "Cancellation acknowledged; work was not verified."
+                    task.updated_at = utc_now()
+                    self.database.save_task(task)
+            self.database.event("workflow_cancelled", {"run_id": self.run_id})
+            return {"cancelled": True, "report": "Workflow cancelled; unfinished tasks were not verified."}
+
+    def _check_cancelled(self) -> None:
+        if self.run_id is not None and self.database.cancellation_requested(self.run_id):
+            raise WorkflowCancelled()
 
     def _plan(self, state: WorkflowState) -> dict:
+        self._check_cancelled()
         tasks = self.director.plan(state["objective"])
+        self._check_cancelled()
+        self._tasks = tasks
         for task in tasks:
             self.database.save_task(task)
         self.database.event("plan_created", {"task_ids": [task.id for task in tasks]})
         return {"tasks": tasks}
 
     def _execute(self, state: WorkflowState) -> dict:
+        isolation.require_isolated_execution()
         results: list[dict] = []
         if not self.connector.config.allow_git:
             for task in state["tasks"]:
@@ -70,6 +98,7 @@ class WorkforceGraph:
         worktrees = GitWorktrees(self.connector.repository, self.worktree_root)
         previous_branch = "HEAD"
         for task in state["tasks"]:
+            self._check_cancelled()
             dependencies = [self.database.get_task(dep) for dep in task.dependencies]
             incomplete = [dep_id for dep_id, dep in zip(task.dependencies, dependencies)
                           if dep is None or dep.status != TaskStatus.COMPLETED]
@@ -112,12 +141,14 @@ class WorkforceGraph:
             commit_ok = False
 
             for attempt in range(self.max_revisions + 1):
+                self._check_cancelled()
                 try:
-                    execution = agent.execute(task, feedback)
+                    execution = agent.execute(task, feedback, run_id=self.run_id)
                 except Exception as exc:  # noqa: BLE001 - record arbitrary provider/tool failures
                     final_result = {"task_id": task.id, "status": "failed",
                                     "summary": f"Employee execution failed: {type(exc).__name__}: {exc}"}
                     break
+                self._check_cancelled()
                 self.database.add_message(Message(task_id=task.id, sender=task.role, recipient="director",
                                                   kind="result", content=execution.summary,
                                                   payload={"status": execution.status,
@@ -127,6 +158,7 @@ class WorkforceGraph:
                     break
 
                 stage = tools.dispatch("git_stage", {})
+                self._check_cancelled()
                 if stage.ok:
                     diff_process = subprocess.run(["git", "diff", base_commit, "--"], cwd=worktree,
                                                   capture_output=True, text=True, timeout=30, check=False)
@@ -143,6 +175,7 @@ class WorkforceGraph:
                 analysis_roles = {"software_architect", "qa_engineer", "code_reviewer",
                                   "security_reviewer", "model_evaluator", "quant_researcher"}
                 has_change = bool(diff_output.strip())
+                diff_complete = len(diff_output) <= 10000
                 try:
                     review = parse_json_response(self.model.complete(
                         EMPLOYEES["code_reviewer"].instructions,
@@ -150,15 +183,18 @@ class WorkforceGraph:
                         f"Return {{\"approved\":bool,\"findings\":str}}. Do not approve empty/unavailable diffs "
                         f"unless the task is analysis-only. Task: {task.description}\nDiff:\n{diff_output[:10000]}\n"
                         f"Tool evidence: {execution.actions}\nAgent summary: {execution.summary}"))
-                    review_ok = (review.get("approved") is True and diff_ok and action_evidence
+                    review_ok = (review.get("approved") is True and diff_ok and diff_complete and action_evidence
                                  and (has_change or task.role in analysis_roles))
                     review_text = str(review.get("findings", ""))
                     if not action_evidence:
                         review_text += " No successful tool evidence was produced."
                     elif not has_change and task.role not in analysis_roles:
                         review_text += " Implementation role produced no code diff."
+                    if not diff_complete:
+                        review_text += " Diff exceeds review limit; incomplete review cannot be approved."
                 except Exception as exc:  # noqa: BLE001 - review must fail closed on provider errors
                     review_text = f"Review failed closed: {exc}"
+                self._check_cancelled()
                 self.database.add_message(Message(task_id=task.id, sender="code_reviewer", recipient="director",
                                                   kind="review_result", content=review_text,
                                                   payload={"approved": review_ok}))
@@ -176,7 +212,17 @@ class WorkforceGraph:
 
                 self.database.add_message(Message(task_id=task.id, sender="director", recipient="qa_engineer",
                                                   kind="qa_request", content="Run the authorized test suite"))
+                before_qa = subprocess.run(["git", "rev-parse", "HEAD"], cwd=worktree,
+                                           capture_output=True, text=True, timeout=15, check=True).stdout.strip()
                 qa = tools.dispatch("run_tests", {})
+                self._check_cancelled()
+                after_qa = subprocess.run(["git", "rev-parse", "HEAD"], cwd=worktree,
+                                          capture_output=True, text=True, timeout=15, check=True).stdout.strip()
+                after_status = subprocess.run(["git", "status", "--porcelain"], cwd=worktree,
+                                              capture_output=True, text=True, timeout=15, check=True).stdout.strip()
+                if before_qa != after_qa or after_status:
+                    qa.ok = False
+                    qa.output += "\nQA changed the reviewed commit or worktree; review and QA must be repeated."
                 self.database.add_message(Message(task_id=task.id, sender="qa_engineer", recipient="director",
                                                   kind="qa_result", content=qa.output[:4000],
                                                   payload={"ok": qa.ok, "metadata": qa.metadata}))

@@ -8,6 +8,12 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from workforce.hardware import detect_hardware, recommend_resources
+
+
+def default_context_tokens() -> int:
+    return recommend_resources(detect_hardware()).context_tokens
+
 
 def local_ollama_url(value: str) -> str:
     """Validate an Ollama origin and pin localhost to a numeric loopback address."""
@@ -46,10 +52,12 @@ def local_ollama_url(value: str) -> str:
 
 
 class ModelLimits(BaseModel):
-    ollama_context_tokens: int = Field(default=8192, ge=256, le=131072)
+    ollama_context_tokens: int = Field(default_factory=default_context_tokens, ge=256, le=131072)
     ollama_output_tokens: int = Field(default=1024, ge=1, le=32768)
     ollama_max_input_bytes: int = Field(default=24000, ge=1, le=1_000_000)
     ollama_max_output_bytes: int = Field(default=65536, ge=1, le=1_000_000)
+    # None preserves Ollama's existing thread selection; callers can opt into a recommendation.
+    ollama_num_threads: int | None = Field(default=None, ge=1, le=256)
 
     @model_validator(mode="after")
     def validate_token_budget(self) -> ModelLimits:
@@ -67,6 +75,8 @@ class WorkforceConfig(ModelLimits):
     max_concurrency: int = Field(default=1, ge=1, le=4)
     max_agent_steps: int = Field(default=8, ge=1, le=24)
     max_revisions: int = Field(default=2, ge=0, le=5)
+    workflow_max_model_calls: int = Field(default=32, ge=1, le=10000)
+    workflow_max_requested_tokens: int = Field(default=262144, ge=1, le=1_000_000_000)
     command_timeout_seconds: int = Field(default=120, ge=1, le=900)
     max_file_bytes: int = Field(default=1_000_000, ge=1024, le=10_000_000)
     allow_read: bool = True
@@ -98,6 +108,9 @@ class WorkforceConfig(ModelLimits):
             "WORKFORCE_OLLAMA_OUTPUT_TOKENS": "ollama_output_tokens",
             "WORKFORCE_OLLAMA_MAX_INPUT_BYTES": "ollama_max_input_bytes",
             "WORKFORCE_OLLAMA_MAX_OUTPUT_BYTES": "ollama_max_output_bytes",
+            "WORKFORCE_OLLAMA_NUM_THREADS": "ollama_num_threads",
+            "WORKFORCE_MAX_MODEL_CALLS": "workflow_max_model_calls",
+            "WORKFORCE_MAX_REQUESTED_TOKENS": "workflow_max_requested_tokens",
         }
         for env, key in env_map.items():
             if env in os.environ:

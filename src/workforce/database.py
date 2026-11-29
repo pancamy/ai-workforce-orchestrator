@@ -2,10 +2,22 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
+import socket
 import sqlite3
+from contextlib import closing
 from pathlib import Path
+from uuid import uuid4
 
-from workforce.schemas import ApprovalRequest, Message, Task
+from workforce.schemas import ApprovalRequest, Message, Task, WorkflowRun, WorkflowStatus, utc_now
+
+
+class RunAlreadyActive(RuntimeError):
+    """Another invocation owns the persistent workflow lock."""
+
+
+class RunNotActive(RuntimeError):
+    """A run no longer owns the persistent workflow lock."""
 
 
 class Database:
@@ -57,7 +69,94 @@ class Database:
                     id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, kind TEXT NOT NULL,
                     details TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
+                CREATE TABLE IF NOT EXISTS workflow_runs (
+                    id TEXT PRIMARY KEY, objective TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN ('running', 'completed', 'failed', 'cancelled', 'abandoned')),
+                    owner_token TEXT NOT NULL, owner_pid INTEGER NOT NULL, owner_host TEXT NOT NULL,
+                    cancellation_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancellation_requested IN (0, 1)),
+                    started_at TEXT NOT NULL, finished_at TEXT, report TEXT, error TEXT
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS workflow_single_active_idx
+                    ON workflow_runs((1)) WHERE status = 'running';
             """)
+
+    @staticmethod
+    def _workflow_run(row: sqlite3.Row) -> WorkflowRun:
+        # The ownership capability is deliberately not exposed with run state.
+        data = dict(row)
+        del data["owner_token"]
+        return WorkflowRun.model_validate(data)
+
+    def acquire_run(self, objective: str) -> tuple[WorkflowRun, str]:
+        """Atomically create the sole active run and return its private owner token."""
+        run_id, token = str(uuid4()), secrets.token_urlsafe(32)
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            active = db.execute("SELECT id FROM workflow_runs WHERE status='running'").fetchone()
+            if active:
+                raise RunAlreadyActive(f"Workflow {active['id']} is already active")
+            db.execute("""INSERT INTO workflow_runs
+                (id, objective, status, owner_token, owner_pid, owner_host, started_at)
+                VALUES (?, ?, 'running', ?, ?, ?, ?)""",
+                (run_id, objective, token, os.getpid(), socket.gethostname(), utc_now().isoformat()))
+            row = db.execute("SELECT * FROM workflow_runs WHERE id=?", (run_id,)).fetchone()
+            return self._workflow_run(row), token
+
+    def get_run(self, run_id: str) -> WorkflowRun | None:
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT * FROM workflow_runs WHERE id=?", (run_id,)).fetchone()
+        return self._workflow_run(row) if row else None
+
+    def active_run(self) -> WorkflowRun | None:
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT * FROM workflow_runs WHERE status='running'").fetchone()
+        return self._workflow_run(row) if row else None
+
+    def latest_run(self) -> WorkflowRun | None:
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT * FROM workflow_runs ORDER BY rowid DESC LIMIT 1").fetchone()
+        return self._workflow_run(row) if row else None
+
+    def request_cancellation(self) -> WorkflowRun | None:
+        """Request cancellation of the run active at the transaction's linearization point."""
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM workflow_runs WHERE status='running'").fetchone()
+            if row is None:
+                return None
+            db.execute("UPDATE workflow_runs SET cancellation_requested=1 WHERE id=?", (row["id"],))
+            return self._workflow_run(db.execute("SELECT * FROM workflow_runs WHERE id=?", (row["id"],)).fetchone())
+
+    def cancellation_requested(self, run_id: str) -> bool:
+        """Fail closed if a run was finalized or manually recovered."""
+        run = self.get_run(run_id)
+        if run is None or run.status != WorkflowStatus.RUNNING:
+            raise RunNotActive(f"Workflow {run_id} is not active")
+        return run.cancellation_requested
+
+    def finalize_run(self, run_id: str, owner_token: str, status: WorkflowStatus,
+                     *, report: str | None = None, error: str | None = None) -> None:
+        """Finalize only the matching active owner; a stop request alone is not acknowledgement."""
+        if status not in (WorkflowStatus.COMPLETED, WorkflowStatus.FAILED, WorkflowStatus.CANCELLED):
+            raise ValueError("Invalid terminal workflow status")
+        with closing(self.connect()) as db, db:
+            cursor = db.execute("""UPDATE workflow_runs SET status=?, finished_at=?, report=?, error=?
+                WHERE id=? AND owner_token=? AND status='running'""",
+                (status, utc_now().isoformat(), report, error, run_id, owner_token))
+            if cursor.rowcount != 1:
+                raise RunNotActive(f"Workflow {run_id} is not active or is not owned by this caller")
+
+    def abandon_run(self, run_id: str) -> bool:
+        """Manual recovery only: caller must verify the owner and its work have stopped.
+
+        PID and host are informational, not reliable process-identity proof. Never call
+        this automatically based on a timeout or PID check.
+        """
+        with closing(self.connect()) as db, db:
+            cursor = db.execute("""UPDATE workflow_runs SET status='abandoned', finished_at=?,
+                error='Manually abandoned after operator verification'
+                WHERE id=? AND status='running'""", (utc_now().isoformat(), run_id))
+            return cursor.rowcount == 1
 
     def save_task(self, task: Task) -> None:
         data = task.model_dump(mode="json")

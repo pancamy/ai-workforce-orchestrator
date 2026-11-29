@@ -3,6 +3,8 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+from workforce import isolation
+
 
 class GitWorktrees:
     """Create isolated task worktrees; never merge or delete without human action."""
@@ -12,6 +14,7 @@ class GitWorktrees:
         self.worktree_root = worktree_root.expanduser().resolve()
 
     def create(self, task_id: str, base: str = "HEAD") -> tuple[Path, str]:
+        isolation.require_isolated_execution()
         branch = "workforce/" + task_id.replace("-", "")[:16]
         target = self.worktree_root / task_id
         self.worktree_root.mkdir(parents=True, exist_ok=True)
@@ -22,6 +25,7 @@ class GitWorktrees:
         return target, branch
 
     def status(self, worktree: Path) -> str:
+        isolation.require_isolated_execution()
         target = worktree.resolve(strict=True)
         if self.worktree_root not in target.parents:
             raise PermissionError("Path is outside the workforce worktree root")

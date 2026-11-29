@@ -12,12 +12,18 @@ class Director:
     def plan(self, objective: str) -> list[Task]:
         roles = ", ".join(k for k in EMPLOYEES if k != "director")
         response = parse_json_response(self.model.complete(
-            "You are the AI Director. Plan carefully, do not claim work has been done. "
-            "Avoid risky or destructive actions. Return only valid JSON.",
-            f"Break this software maintenance objective into 1-5 independent or dependent tasks. "
-            f"Use only these employee role ids: {roles}. Dependencies reference earlier task indices "
-            f"as integers. Return {{\"tasks\":[{{\"title\":str,\"description\":str,"
-            f"\"role\":str,\"depends_on\":[integer]}}]}}. Objective: {objective}"))
+            "You are the AI Director. Return only valid JSON. Plan, do not claim work was done. "
+            "Avoid risky or destructive actions.",
+            f"Plan 1-3 concise tasks using only these roles: {roles}. Prefer one task when sufficient. "
+            "Preserve the objective's target, scope and safety constraints in every task; "
+            "repeat explicit restrictions in each task description. "
+            "never add changes when the objective says not to modify. "
+            "Dependencies are 0-indexed integers referring only to earlier tasks: "
+            "task 0 has [], task 1 may have [0], task 2 may have [0,1]. "
+            "Use [] for independent tasks. Keep titles and descriptions short. "
+            'Return {"tasks":[{"title":"...","description":"...",'
+            '"role":"...","depends_on":[]}]}.\n'
+            f"Objective: {objective}"))
         items = response.get("tasks")
         if not isinstance(items, list) or not 1 <= len(items) <= 5:
             raise ValueError("Director must return between one and five tasks")

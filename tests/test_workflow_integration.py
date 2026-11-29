@@ -2,11 +2,20 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
+from workforce import isolation
 from workforce.config import WorkforceConfig
 from workforce.connector import ProjectConnector
 from workforce.database import Database
 from workforce.director import Director
 from workforce.graph import WorkforceGraph
+
+
+@pytest.fixture(autouse=True)
+def bypass_unimplemented_isolation_for_disposable_integration(monkeypatch):
+    # Tests in this module use trusted throwaway repositories only. This is not a sandbox test.
+    monkeypatch.setattr(isolation, "require_isolated_execution", lambda: None)
 
 
 class ScriptedModel:
@@ -131,3 +140,64 @@ def test_employee_exception_persists_failed_status(tmp_path):
     assert task.status == "failed"
     assert "inference unavailable" in task.error
     assert not database.pending_approvals()
+
+
+def test_workflow_cancellation_after_model_response_blocks_write(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    git(repo, "config", "user.name", "Workforce Test")
+    git(repo, "config", "user.email", "test@example.invalid")
+    (repo / "initial.txt").write_text("initial")
+    git(repo, "add", "initial.txt")
+    git(repo, "commit", "-m", "initial")
+    state = tmp_path / "state"
+    config = WorkforceConfig(project_path=repo, state_dir=state, allow_git=True, allow_write=True)
+    database = Database(state / "workforce.sqlite3")
+    run, token = database.acquire_run("test cancellation")
+
+    class Model(ScriptedModel):
+        def complete(self, system, prompt):
+            answer = super().complete(system, prompt)
+            if self.calls == 2:
+                database.request_cancellation()
+            return answer
+
+    model = Model()
+    graph = WorkforceGraph(Director(model), model, ProjectConnector(config), database,
+                           state / "worktrees", max_steps=3, max_revisions=0)
+    graph.run_id = run.id
+    result = graph.invoke("Create a small status note")
+    task = database.list_tasks()[0]
+    assert result["cancelled"] is True
+    assert task.status == "cancelled"
+    assert not (state / "worktrees" / task.id / "note.txt").exists()
+    from workforce.schemas import WorkflowStatus
+    database.finalize_run(run.id, token, WorkflowStatus.CANCELLED)
+
+
+def test_qa_modification_invalidates_reviewed_result(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    git(repo, "config", "user.name", "Workforce Test")
+    git(repo, "config", "user.email", "test@example.invalid")
+    (repo / "test_smoke.py").write_text(
+        "from pathlib import Path\n"
+        "def test_smoke():\n    Path('qa_generated.txt').write_text('changed')\n"
+    )
+    git(repo, "add", "test_smoke.py")
+    git(repo, "commit", "-m", "initial")
+    state = tmp_path / "state"
+    config = WorkforceConfig(project_path=repo, state_dir=state, allow_git=True,
+                             allow_write=True, allow_tests=True)
+    database = Database(state / "workforce.sqlite3")
+    model = ScriptedModel()
+    graph = WorkforceGraph(Director(model), model, ProjectConnector(config), database,
+                           state / "worktrees", max_steps=3, max_revisions=0)
+    graph.invoke("Create a small status note")
+    task = database.list_tasks()[0]
+    assert task.status == "failed"
+    qa_messages = [message for message in database.messages(task.id) if message.kind == "qa_result"]
+    assert qa_messages[0].payload["ok"] is False
+    assert "QA changed" in qa_messages[0].content

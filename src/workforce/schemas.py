@@ -20,7 +20,29 @@ class TaskStatus(StrEnum):
     APPROVAL = "approval"
     COMPLETED = "completed"
     FAILED = "failed"
+    CANCELLED = "cancelled"
     REJECTED = "rejected"
+
+
+class WorkflowStatus(StrEnum):
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    ABANDONED = "abandoned"
+
+
+class WorkflowRun(BaseModel):
+    id: str
+    objective: str
+    status: WorkflowStatus
+    owner_pid: int
+    owner_host: str
+    cancellation_requested: bool = False
+    started_at: datetime
+    finished_at: datetime | None = None
+    report: str | None = None
+    error: str | None = None
 
 
 class Task(BaseModel):

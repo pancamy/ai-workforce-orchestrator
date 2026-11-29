@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
+from contextlib import closing
 from pathlib import Path
 
 import typer
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
@@ -11,13 +13,13 @@ from rich.table import Table
 from workforce import __version__
 from workforce.config import WorkforceConfig
 from workforce.connector import ProjectConnector
-from workforce.database import Database
+from workforce.database import Database, RunAlreadyActive
 from workforce.director import Director
 from workforce.employees import EMPLOYEES
 from workforce.graph import WorkforceGraph
 from workforce.hardware import detect_hardware
 from workforce.llm import OllamaProvider
-from workforce.schemas import TaskStatus
+from workforce.schemas import TaskStatus, WorkflowStatus, utc_now
 
 app = typer.Typer(name="workforce", help="Local autonomous AI software workforce", no_args_is_help=True)
 console = Console()
@@ -28,13 +30,17 @@ def services() -> tuple[WorkforceConfig, Database, OllamaProvider]:
     return config, Database(config.state_dir / "workforce.sqlite3"), OllamaProvider(
         config.ollama_base_url, config.ollama_model,
         context_tokens=config.ollama_context_tokens, output_tokens=config.ollama_output_tokens,
-        max_input_bytes=config.ollama_max_input_bytes, max_output_bytes=config.ollama_max_output_bytes)
+        max_input_bytes=config.ollama_max_input_bytes, max_output_bytes=config.ollama_max_output_bytes,
+        num_threads=config.ollama_num_threads)
 
 
 def require_project(config: WorkforceConfig) -> Path:
     if config.project_path is None:
         raise typer.BadParameter("Set project_path with `workforce config set project_path /absolute/path` first")
-    path = config.project_path.expanduser().resolve(strict=True)
+    try:
+        path = config.project_path.expanduser().resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise typer.BadParameter(f"Cannot access configured project_path: {exc}") from exc
     if not path.is_dir() or not (path / ".git").exists():
         raise typer.BadParameter("Configured project_path must be a Git repository")
     return path
@@ -59,7 +65,15 @@ def status() -> None:
     table.add_row("Model", "ready" if ready else "unavailable")
     table.add_row("Details", detail)
     table.add_row("Project", str(config.project_path or "not configured"))
-    table.add_row("Pending tasks", str(sum(t.status in (TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.REVIEW) for t in db.list_tasks())))
+    run_state = db.active_run() or db.latest_run()
+    if run_state:
+        table.add_row("Run ID", run_state.id)
+        table.add_row("Run state", str(run_state.status))
+        table.add_row("Cancellation requested", "yes" if run_state.cancellation_requested else "no")
+    else:
+        table.add_row("Run state", "none")
+    table.add_row("Pending tasks", str(sum(t.status in (TaskStatus.PENDING, TaskStatus.ACCEPTED,
+        TaskStatus.RUNNING, TaskStatus.REVIEW, TaskStatus.APPROVAL) for t in db.list_tasks())))
     table.add_row("Approval requests", str(len(db.pending_approvals())))
     console.print(table)
 
@@ -93,6 +107,7 @@ def health() -> None:
     console.print(f"State database: {db.path}")
     console.print(f"Memory: {hardware.memory_bytes or 'unknown'} bytes; CPUs: {hardware.cpu_count or 'unknown'}")
     console.print(f"Configured concurrency: {cfg.max_concurrency}; actual workflow concurrency: 1")
+    console.print("Repository execution: disabled (validated isolation backend unavailable)")
     if not ready:
         raise typer.Exit(1)
 
@@ -108,50 +123,102 @@ def run(objective: str = typer.Argument(..., help="Software maintenance objectiv
     if not config.allow_write:
         console.print("[yellow]Read-only by default. Configure allow_write=true to permit changes.[/yellow]")
     try:
-        connector = ProjectConnector(config, config.state_dir / "worktrees")
-    except ValueError as exc:
-        raise typer.BadParameter(str(exc)) from exc
-    graph = WorkforceGraph(Director(model), model, connector, db,
-                           config.state_dir / "worktrees", config.max_agent_steps, config.max_revisions)
+        run_state, owner_token = db.acquire_run(objective)
+    except RunAlreadyActive as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1) from exc
+    terminal_status = WorkflowStatus.FAILED
+    report_text = None
+    error = None
     try:
+        console.print(f"Run ID: {run_state.id}")
+        try:
+            connector = ProjectConnector(config, config.state_dir / "worktrees")
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        run_model = model.for_run(config)
+        graph = WorkforceGraph(Director(run_model), run_model, connector, db,
+                               config.state_dir / "worktrees", config.max_agent_steps, config.max_revisions)
+        graph.run_id = run_state.id
+        if db.cancellation_requested(run_state.id):
+            terminal_status = WorkflowStatus.CANCELLED
+            console.print("Cancellation acknowledged before workflow invocation.")
+            return
         result = graph.invoke(objective)
+        report_text = result.get("report", "No report produced")
+        # A graph integration must explicitly acknowledge cancellation; a request
+        # arriving too late (or ignored by the graph) is not itself cancellation.
+        results = result.get("results")
+        valid_results = (isinstance(results, list) and bool(results)
+                         and all(isinstance(item, dict) and item.get("status") == "completed"
+                                 for item in results))
+        terminal_status = (WorkflowStatus.CANCELLED if result.get("cancelled") is True
+                           else WorkflowStatus.COMPLETED if valid_results
+                           else WorkflowStatus.FAILED)
+        console.print(Panel(report_text, title="Run report"))
+        if terminal_status == WorkflowStatus.COMPLETED and db.cancellation_requested(run_state.id):
+            console.print("Cancellation was requested but not acknowledged by the workflow.")
+        if terminal_status == WorkflowStatus.FAILED:
+            error = "One or more tasks did not complete successfully"
+            raise typer.Exit(1)
+    except typer.Exit:
+        raise
     except Exception as exc:
+        terminal_status = WorkflowStatus.FAILED
+        error = f"{type(exc).__name__}: {exc}"
         db.event("workflow_error", {"error": str(exc)})
         console.print(f"[red]Workflow failed: {exc}[/red]")
         raise typer.Exit(1) from exc
-    console.print(Panel(result.get("report", "No report produced"), title="Run report"))
+    except BaseException as exc:
+        terminal_status = WorkflowStatus.FAILED
+        error = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        db.finalize_run(run_state.id, owner_token, terminal_status, report=report_text, error=error)
+
+
+def _decide_task_approvals(db: Database, task_id: str, decision: str) -> None:
+    """Atomically decide pending requests and update the task while no run is active."""
+    with closing(db.connect()) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if connection.execute("SELECT 1 FROM workflow_runs WHERE status='running'").fetchone():
+            raise typer.BadParameter("Cannot decide approvals while a workflow run is active")
+        task = connection.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if task is None:
+            raise typer.BadParameter("Unknown task ID")
+        if task["status"] != TaskStatus.APPROVAL:
+            raise typer.BadParameter("Task is not awaiting approval")
+        approvals = connection.execute(
+            "SELECT id, action FROM approvals WHERE task_id=? AND decision='pending'", (task_id,)
+        ).fetchall()
+        if not approvals:
+            raise typer.BadParameter("No pending approval exists for this task")
+        if decision == "approved" and any(a["action"] != "manual_qa_verification" for a in approvals):
+            raise typer.BadParameter("Only manual QA verification can be accepted by this command")
+        connection.execute("UPDATE approvals SET decision=? WHERE task_id=? AND decision='pending'",
+                           (decision, task_id))
+        status = TaskStatus.FAILED if decision == "approved" else TaskStatus.REJECTED
+        error = ("Manual verification accepted; automated QA was not run and completion is unverified"
+                 if decision == "approved" else "Manual approval rejected")
+        connection.execute("UPDATE tasks SET status=?, error=?, updated_at=? WHERE id=?",
+                           (status, error, utc_now().isoformat(), task_id))
+        kind = "human_approval" if decision == "approved" else "human_rejection"
+        details = {"decision": decision, "approval_ids": [a["id"] for a in approvals]}
+        connection.execute("INSERT INTO events(task_id,kind,details) VALUES(?,?,?)",
+                           (task_id, kind, json.dumps(details)))
 
 
 @app.command()
 def approve(task_id: str = typer.Argument(..., help="Task ID with pending approval")) -> None:
     _, db, _ = services()
-    task = db.get_task(task_id)
-    if task is None:
-        raise typer.BadParameter("Unknown task ID")
-    approvals = [approval for approval in db.pending_approvals() if approval["task_id"] == task_id]
-    if not approvals:
-        raise typer.BadParameter("No pending approval exists for this task")
-    for approval in approvals:
-        db.decide_approval(approval["id"], "approved")
-    db.event("human_approval", {"decision": "approved", "approval_ids": [a["id"] for a in approvals]}, task_id)
-    # Acceptance of a manual check is not evidence that the automated workflow passed QA.
-    task.status = TaskStatus.FAILED
-    task.error = "Manual verification accepted; automated QA was not run and completion is unverified"
-    db.save_task(task)
+    _decide_task_approvals(db, task_id, "approved")
     console.print(f"Recorded manual acceptance for {task_id}; automated completion remains unverified. No merge was performed.")
 
 
 @app.command()
 def reject(task_id: str = typer.Argument(..., help="Task ID to reject")) -> None:
     _, db, _ = services()
-    task = db.get_task(task_id)
-    if task is None:
-        raise typer.BadParameter("Unknown task ID")
-    task.status = TaskStatus.REJECTED
-    db.save_task(task)
-    for approval in [item for item in db.pending_approvals() if item["task_id"] == task_id]:
-        db.decide_approval(approval["id"], "rejected")
-    db.event("human_rejection", {"decision": "rejected"}, task_id)
+    _decide_task_approvals(db, task_id, "rejected")
     console.print(f"Rejected task {task_id}.")
 
 
@@ -189,14 +256,40 @@ def config(action: str = typer.Argument("show"), key: str | None = typer.Argumen
     except (TypeError, ValueError):
         parsed = value
     current[key] = parsed
-    updated = WorkforceConfig.model_validate(current)
+    try:
+        updated = WorkforceConfig.model_validate(current)
+    except ValidationError as exc:
+        raise typer.BadParameter(str(exc)) from exc
     console.print(f"Saved {updated.save()}")
 
 
 @app.command()
 def stop() -> None:
-    """Stop is a no-op for the synchronous CLI; no background worker is launched."""
-    console.print("No background workforce process is running. Active CLI runs cannot be stopped from another invocation.")
+    """Request cooperative cancellation; blocking operations are not interrupted."""
+    _, db, _ = services()
+    run_state = db.request_cancellation()
+    if run_state is None:
+        console.print("No active workflow run.")
+        return
+    console.print(f"Cancellation requested for run {run_state.id}. "
+                  "It must be acknowledged at a cooperative boundary; blocking calls are not interrupted.")
+
+
+@app.command()
+def recover(run_id: str = typer.Argument(..., help="Exact ID of the run to abandon")) -> None:
+    """Manually abandon a run only after verifying all its work has stopped."""
+    _, db, _ = services()
+    run_state = db.active_run()
+    if run_state is None or run_state.id != run_id:
+        raise typer.BadParameter("That run is not active")
+    console.print(f"Run {run_state.id}: recorded PID {run_state.owner_pid} on {run_state.owner_host}. "
+                  "PID and host do not prove process identity. Verify the owner and all work "
+                  "it started have stopped; otherwise recovery can cause concurrent execution.")
+    typer.confirm("Abandon this run and release its lock?", abort=True)
+    if not db.abandon_run(run_id):
+        console.print("The run is no longer active; no lock was released.")
+        raise typer.Exit(1)
+    console.print(f"Run {run_id} marked abandoned; its lock was released.")
 
 
 if __name__ == "__main__":

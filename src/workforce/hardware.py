@@ -14,6 +14,29 @@ class HardwareInfo:
     cpu_count: int | None
 
 
+@dataclass(frozen=True)
+class ResourceRecommendation:
+    """Conservative starting points, not guarantees of available memory or performance."""
+
+    context_tokens: int
+    num_threads: int
+
+
+def recommend_resources(hardware: HardwareInfo) -> ResourceRecommendation:
+    """Use physical RAM as a coarse hint; unknown resources get the smallest defaults."""
+    gib = 1024 ** 3
+    memory = hardware.memory_bytes
+    if memory is not None and memory >= 16 * gib:
+        context = 8192
+    elif memory is not None and memory >= 8 * gib:
+        context = 4096
+    else:
+        context = 2048
+    cpus = hardware.cpu_count
+    threads = min(4, cpus) if cpus is not None and cpus > 0 else 1
+    return ResourceRecommendation(context_tokens=context, num_threads=threads)
+
+
 def detect_hardware() -> HardwareInfo:
     memory: int | None = None
     if sys.platform == "darwin":

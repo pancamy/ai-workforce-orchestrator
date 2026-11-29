@@ -5,7 +5,7 @@
 3. Create and activate a virtual environment, then install this project with `python -m pip install -e '.[dev]'`.
 4. Run `workforce start`; it verifies local service and model availability. No cloud API fallback is configured.
 5. Create a disposable Git repository for testing and explicitly configure its absolute path. Do not configure StockMindAI or a production repository at this stage.
-6. After reviewing [security boundaries](../reference/SECURITY.md), enable the minimum needed capabilities, e.g. `workforce config set allow_git true`, `workforce config set allow_write true`, `workforce config set allow_tests true`.
-7. Test execution is not sandboxed. Only run trusted disposable code in a suitably isolated environment; see [security boundaries](../reference/SECURITY.md). Do not use on real targets until the remaining security work is completed.
+6. Review [security boundaries](../reference/SECURITY.md). Repository execution is blocked even if capability flags are enabled, until a validated sandbox is implemented.
+7. Do not use on real targets until isolation and remaining security work are complete.
 
 State and database are stored under `~/.local/state/local-ai-workforce`; configuration is in `~/.config/local-ai-workforce/config.toml`.

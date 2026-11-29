@@ -5,5 +5,7 @@ __pycache__/
 .workforce/
 .pytest_cache/
 .ruff_cache/
+.coverage
+.coverage.*
 dist/
 build/
