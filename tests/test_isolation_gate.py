@@ -20,9 +20,9 @@ def test_repository_commands_fail_closed_without_starting_process(tmp_path, monk
     for name in ("run_tests", "git_status", "git_diff", "git_stage", "git_commit"):
         result = tools.dispatch(name, {"message": "test"})
         assert not result.ok
-        assert "isolation" in result.output
-    with pytest.raises(PermissionError, match="isolation"):
-        GitWorktrees(tmp_path, tmp_path / "worktrees").create("task")
+        assert "sandbox_image" in result.output
+    with pytest.raises(PermissionError, match="sandbox_image"):
+        GitWorktrees(tmp_path, tmp_path / "worktrees", None).create("task")
 
 
 def test_graph_refuses_to_plan_without_validated_isolation(tmp_path):
@@ -33,11 +33,11 @@ def test_graph_refuses_to_plan_without_validated_isolation(tmp_path):
             pytest.fail("Should not plan or touch repository")
 
     graph = WorkforceGraph(Director(), None, None, None, tmp_path, 1, 0)
-    with pytest.raises(PermissionError, match="isolation"):
+    with pytest.raises(PermissionError, match="sandbox_image"):
         graph.invoke("objective")
 
 
-def test_cli_records_failed_run_when_isolation_unavailable(tmp_path, monkeypatch):
+def test_cli_requires_digest_image_before_acquiring_or_planning_run(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / ".git").mkdir()
@@ -57,6 +57,28 @@ def test_cli_records_failed_run_when_isolation_unavailable(tmp_path, monkeypatch
     monkeypatch.setattr(cli, "services", lambda: (config, db, Model()))
     result = CliRunner().invoke(cli.app, ["run", "objective"])
     assert result.exit_code != 0
-    assert "isolation" in result.output
-    assert db.latest_run().status == "failed"
+    assert "sandbox_image" in result.output
+    assert db.latest_run() is None
     assert not db.list_tasks()
+
+
+def test_isolation_gate_accepts_only_digest_pinned_image(monkeypatch):
+    from workforce.isolation import require_isolated_execution
+
+    image = "sha256:" + "a" * 64
+    assert require_isolated_execution(image) == image
+    monkeypatch.setenv("WORKFORCE_SANDBOX_IMAGE", image)
+    with pytest.raises(PermissionError, match="sandbox_image"):
+        require_isolated_execution(None)
+    for invalid in ("python:3.12", "repo:tag", "repo@sha256:" + "A" * 64):
+        with pytest.raises(PermissionError, match="sandbox_image"):
+            require_isolated_execution(invalid)
+
+
+def test_sandbox_image_environment_is_loaded_and_validated(tmp_path, monkeypatch):
+    image = "registry.example/python@sha256:" + "e" * 64
+    monkeypatch.setenv("WORKFORCE_SANDBOX_IMAGE", image)
+    assert WorkforceConfig.load(tmp_path / "absent.toml").sandbox_image == image
+    monkeypatch.setenv("WORKFORCE_SANDBOX_IMAGE", "python:latest")
+    with pytest.raises(ValueError, match="sandbox_image"):
+        WorkforceConfig.load(tmp_path / "absent.toml")

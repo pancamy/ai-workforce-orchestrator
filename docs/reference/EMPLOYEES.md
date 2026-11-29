@@ -2,7 +2,7 @@
 
 The workforce defines eleven role identities in [the employee registry](../../src/workforce/employees.py). They share the configured Ollama model; the identities supply different instructions and tool allowlists, not separate models or independent guarantees of expertise. Run `workforce employees` to display the registry.
 
-**Current execution status:** the autonomous graph is unconditionally blocked before planning because no validated isolation backend exists. The behavior described below is implemented workflow logic, not an available autonomous service. Do not connect StockMindAI or a production or sensitive repository. See [security boundaries](SECURITY.md) and [model configuration](../guides/MODEL_CONFIGURATION.md).
+**Current execution status:** the graph can execute against a configured digest-pinned Docker image and disposable Git repository. One Python bug-fix flow passed live; other employee roles and broad reliability have not been independently acceptance-tested. Do not connect StockMindAI or production/sensitive repositories. See [security boundaries](SECURITY.md) and [model configuration](../guides/MODEL_CONFIGURATION.md).
 
 ## Roster and registered tools
 
@@ -25,7 +25,7 @@ Role instructions include restrictions such as no production-data mutation and n
 ## How roles are used
 
 - The separate `Director` planner asks for one to three tasks, but validates and accepts one to five. Roles must be in the registry and cannot be `director`; dependencies must refer to earlier tasks. The Director's registered `plan` and `review` labels are not generic employee-dispatch tools.
-- An assigned employee uses a bounded model-driven loop, requesting at most one tool per turn. `done` ends the loop; a nonempty summary yields an agent-level `completed` status, not proof that the task passed workflow review and QA. Exhausting `max_agent_steps` yields `budget_exhausted` if no completion is returned.
+- An assigned employee requests at most one tool per turn. The default `max_agent_steps=0` removes the per-employee step cap; an explicitly configured positive cap still yields `budget_exhausted` when reached. The CLI's shared model-call and requested-capacity budgets still apply. `done` with a nonempty summary yields agent-level `completed`, not proof that workflow review and QA passed. An unbudgeted direct agent call with no step cap can loop indefinitely.
 - With a database attached, employee agents additionally have `remember` and `share_knowledge`; `message` requires a database, a registered recipient and nonempty content. Recent knowledge and task messages are included as untrusted context. Without a database these memory tools are unavailable and messages are rejected.
 - The intended workflow performs a separate model review using the Code Reviewer instructions and runs QA directly through `run_tests`; it does not start independent reviewer and QA agents for those stages. Review, QA and commit conditions determine task completion. Task execution is serial regardless of `max_concurrency`.
 
@@ -33,8 +33,8 @@ Role instructions include restrictions such as no production-data mutation and n
 
 `list_files` and `read_file` inspect authorized workspace paths; `write_file` writes UTF-8 content; `run_tests` invokes pytest; `git_status`, `git_diff` and `git_commit` expose limited Git operations; `message` records a task-linked message. The graph also uses `git_stage` internally, but it is not an employee tool. There is no general shell or merge tool.
 
-Tool registration is not permission to act: `allow_read` defaults to true, while `allow_write`, `allow_git` and `allow_tests` default to false. File operations have path and byte restrictions; Git and pytest also hit the unconditional isolation gate. Worktrees are not a sandbox, and direct file tools are not a complete security boundary. See [security boundaries](SECURITY.md) for limitations.
+Tool registration is not permission to act: `allow_read` defaults to true, while `allow_write`, `allow_git` and `allow_tests` default to false. Git and pytest actions use the configured digest-pinned container; direct file operations run against the private sanitized snapshot. This is defense-in-depth, not independent security certification. See [security boundaries](SECURITY.md).
 
 ## Observed live behavior
 
-In the opt-in synthetic live test using `qwen2.5-coder:3b`, the Software Architect successfully called `list_files`, but returned `budget_exhausted` after four actions rather than completing; the test failed its completion assertion. This was the **agent step limit**, not evidence that the shared workflow model-call or requested-token budget was exhausted. A separate disposable-repository acceptance test confirmed that the isolation gate blocked the graph before planning and repository operations. These observations do not establish reliable autonomous completion. See [the live test](../../tests/test_phase2_live.py).
+Earlier opt-in tests observed repeated file reads and budget exhaustion. A bounded loop guard and edit-recovery path now allow an implementation change to be handed to the independent review/QA gates. One local-model disposable calculator repair passed QA/review/commit through both graph and CLI. This is one scenario only; other employees and revision paths are not verified. See [the live tests](../../tests/test_phase2_live.py).

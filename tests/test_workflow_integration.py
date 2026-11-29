@@ -1,21 +1,79 @@
 import json
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
-from workforce import isolation
+import workforce.sandbox_workspace as sandbox_module
 from workforce.config import WorkforceConfig
 from workforce.connector import ProjectConnector
 from workforce.database import Database
 from workforce.director import Director
 from workforce.graph import WorkforceGraph
+from workforce.sandbox_workspace import SandboxResult, SandboxWorkspaceError
 
+TEST_IMAGE = "sha256:" + "a" * 64
 
 @pytest.fixture(autouse=True)
-def bypass_unimplemented_isolation_for_disposable_integration(monkeypatch):
-    # Tests in this module use trusted throwaway repositories only. This is not a sandbox test.
-    monkeypatch.setattr(isolation, "require_isolated_execution", lambda: None)
+def mock_sandbox_backend(monkeypatch):
+    """Emulate the fixed backend only against test-created repository snapshots."""
+    monkeypatch.setattr("workforce.sandbox_workspace.SandboxWorkspace.verify_runtime",
+                        lambda self: {"git": "git version test", "python": "python3", "pytest": "available"})
+
+    monkeypatch.setattr("workforce.sandbox_workspace.SandboxWorkspace.verify_runtime",
+                        lambda self: {"git": "git version test", "python": "python3", "pytest": "available"})
+
+    def run_operation(workspace, image, operation, *, timeout=120, **arguments):
+        assert image == TEST_IMAGE
+        env = {
+            **os.environ,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_AUTHOR_NAME": "Workforce Test",
+            "GIT_AUTHOR_EMAIL": "test@example.invalid",
+            "GIT_COMMITTER_NAME": "Workforce Test",
+            "GIT_COMMITTER_EMAIL": "test@example.invalid",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONNOUSERSITE": "1",
+        }
+        common = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null"]
+        commands = {
+            "git_init": common + ["init", "-q", "-b", "main", str(workspace)],
+            "git_branch": common + ["switch", "-c", arguments.get("branch", "")],
+            "git_checkout": common + ["switch", arguments.get("branch", "")],
+            "git_branch_current": common + ["branch", "--show-current"],
+            "git_status": common + ["status", "--short", "--branch"],
+            "git_stage": common + ["add", "--all", "--", *arguments.get("paths", [])],
+            "git_commit": common + ["-c", "user.name=Workforce", "-c",
+                                     "user.email=workforce@localhost", "commit", "-q",
+                                     "-m", arguments.get("message", "")],
+            "git_head": common + ["rev-parse", "--verify", "HEAD"],
+            "git_diff": common + ["diff", "--no-ext-diff", arguments.get("base", ""), "--"],
+        }
+        if operation == "git_init":
+            completed = subprocess.run(commands[operation], cwd=workspace, env=env,
+                                       capture_output=True, timeout=timeout, check=False)
+            if completed.returncode == 0:
+                completed = subprocess.run(common + ["-c", "user.name=Workforce", "-c",
+                    "user.email=workforce@localhost", "commit", "--allow-empty", "-q", "-m",
+                    "Workforce baseline snapshot"], cwd=workspace, env=env,
+                    capture_output=True, timeout=timeout, check=False)
+        elif operation == "pytest":
+            target = workspace / arguments["target"]
+            completed = subprocess.run(
+                [sys.executable, "-I", "-m", "pytest", "-q", "-p", "no:cacheprovider", str(target)],
+                cwd=workspace, env=env, capture_output=True, timeout=timeout, check=False,
+            )
+        else:
+            completed = subprocess.run(commands[operation], cwd=workspace, env=env,
+                                       capture_output=True, timeout=timeout, check=False)
+        return SandboxResult(operation, completed.stdout, completed.stderr, completed.returncode,
+                             False, False, False, "mock-workforce-sandbox")
+
+    monkeypatch.setattr("workforce.sandbox_workspace.run_operation", run_operation)
 
 
 class ScriptedModel:
@@ -53,13 +111,17 @@ def test_autonomous_task_uses_isolated_worktree_and_persistent_evidence(tmp_path
     git(repo, "config", "user.name", "Workforce Test")
     git(repo, "config", "user.email", "test@example.invalid")
     (repo / "test_smoke.py").write_text("def test_smoke():\n    assert 1 + 1 == 2\n", encoding="utf-8")
+    (repo / ".env").write_text("API_TOKEN=host-only\n", encoding="utf-8")
+    (repo / ".gitignore").write_text(".env\n", encoding="utf-8")
     git(repo, "add", "test_smoke.py")
+    git(repo, "add", ".gitignore")
     git(repo, "commit", "-m", "initial")
     original_head = git(repo, "rev-parse", "HEAD")
 
     state = tmp_path / "state"
     config = WorkforceConfig(project_path=repo, state_dir=state, allow_git=True,
-                             allow_write=True, allow_tests=True, max_agent_steps=3)
+                             allow_write=True, allow_tests=True, max_agent_steps=3,
+                             sandbox_image=TEST_IMAGE)
     database = Database(state / "workforce.sqlite3")
     model = ScriptedModel()
     graph = WorkforceGraph(Director(model), model, ProjectConnector(config, state / "worktrees"), database,
@@ -67,13 +129,17 @@ def test_autonomous_task_uses_isolated_worktree_and_persistent_evidence(tmp_path
     outcome = graph.invoke("Create a small status note")
 
     task = database.list_tasks()[0]
-    assert task.status == "completed"
+    assert task.status == "completed", task.error
     assert task.branch.startswith("workforce/")
     assert outcome["report"].find("verified completed: 1") >= 0
     assert git(repo, "rev-parse", "HEAD") == original_head
     assert git(repo, "status", "--porcelain") == ""
-    worktree_path = state / "worktrees" / task.id
+    worktree_path = next((state / "worktrees").glob("*/source"))
+    run_root = worktree_path.parent
+    assert run_root.stat().st_mode & 0o777 == 0o700
+    assert not (worktree_path / ".env").exists()
     assert (worktree_path / "note.txt").read_text(encoding="utf-8") == "work complete\n"
+    assert not (repo / "note.txt").exists()
     assert "1 passed" in database.recent_events()[0]["details"] or any(
         event["kind"] == "qa_result" and "1 passed" in event["details"]
         for event in database.recent_events(100))
@@ -103,7 +169,7 @@ def test_untrusted_review_string_never_approves_and_no_manual_qa_shortcut(tmp_pa
 
     state = tmp_path / "state"
     config = WorkforceConfig(project_path=repo, state_dir=state, allow_git=True,
-                             allow_write=True, allow_tests=False)
+                             allow_write=True, allow_tests=False, sandbox_image=TEST_IMAGE)
     database = Database(state / "workforce.sqlite3")
     model = Model()
     graph = WorkforceGraph(Director(model), model, ProjectConnector(config), database,
@@ -130,7 +196,7 @@ def test_employee_exception_persists_failed_status(tmp_path):
             return super().complete(system, prompt)
 
     state = tmp_path / "state"
-    config = WorkforceConfig(project_path=repo, state_dir=state, allow_git=True)
+    config = WorkforceConfig(project_path=repo, state_dir=state, allow_git=True, sandbox_image=TEST_IMAGE)
     database = Database(state / "workforce.sqlite3")
     model = Model()
     graph = WorkforceGraph(Director(model), model, ProjectConnector(config), database,
@@ -152,7 +218,8 @@ def test_workflow_cancellation_after_model_response_blocks_write(tmp_path):
     git(repo, "add", "initial.txt")
     git(repo, "commit", "-m", "initial")
     state = tmp_path / "state"
-    config = WorkforceConfig(project_path=repo, state_dir=state, allow_git=True, allow_write=True)
+    config = WorkforceConfig(project_path=repo, state_dir=state, allow_git=True, allow_write=True,
+                             sandbox_image=TEST_IMAGE)
     database = Database(state / "workforce.sqlite3")
     run, token = database.acquire_run("test cancellation")
 
@@ -171,7 +238,7 @@ def test_workflow_cancellation_after_model_response_blocks_write(tmp_path):
     task = database.list_tasks()[0]
     assert result["cancelled"] is True
     assert task.status == "cancelled"
-    assert not (state / "worktrees" / task.id / "note.txt").exists()
+    assert not any((state / "worktrees").glob("*/source/note.txt"))
     from workforce.schemas import WorkflowStatus
     database.finalize_run(run.id, token, WorkflowStatus.CANCELLED)
 
@@ -190,7 +257,7 @@ def test_qa_modification_invalidates_reviewed_result(tmp_path):
     git(repo, "commit", "-m", "initial")
     state = tmp_path / "state"
     config = WorkforceConfig(project_path=repo, state_dir=state, allow_git=True,
-                             allow_write=True, allow_tests=True)
+                             allow_write=True, allow_tests=True, sandbox_image=TEST_IMAGE)
     database = Database(state / "workforce.sqlite3")
     model = ScriptedModel()
     graph = WorkforceGraph(Director(model), model, ProjectConnector(config), database,
@@ -201,3 +268,40 @@ def test_qa_modification_invalidates_reviewed_result(tmp_path):
     qa_messages = [message for message in database.messages(task.id) if message.kind == "qa_result"]
     assert qa_messages[0].payload["ok"] is False
     assert "QA changed" in qa_messages[0].content
+
+
+def test_sandbox_operation_failure_keeps_source_repository_unchanged(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    git(repo, "config", "user.name", "Workforce Test")
+    git(repo, "config", "user.email", "test@example.invalid")
+    (repo / "original.txt").write_text("source", encoding="utf-8")
+    git(repo, "add", "original.txt")
+    git(repo, "commit", "-m", "initial")
+    original_head = git(repo, "rev-parse", "HEAD")
+    original_status = git(repo, "status", "--porcelain")
+    delegate = sandbox_module.run_operation
+
+    def fail_snapshot_stage(workspace, image, operation, *, timeout=120, **arguments):
+        if operation == "git_stage":
+            raise SandboxWorkspaceError("injected sandbox stage failure")
+        return delegate(workspace, image, operation, timeout=timeout, **arguments)
+
+    monkeypatch.setattr(sandbox_module, "run_operation", fail_snapshot_stage)
+    state = tmp_path / "state"
+    config = WorkforceConfig(project_path=repo, state_dir=state, allow_git=True,
+                             sandbox_image=TEST_IMAGE)
+    database = Database(state / "workforce.sqlite3")
+    model = ScriptedModel()
+    graph = WorkforceGraph(Director(model), model, ProjectConnector(config), database,
+                           state / "worktrees", max_steps=3, max_revisions=0)
+
+    graph.invoke("Inspect the project")
+
+    task = database.list_tasks()[0]
+    assert task.status == "failed"
+    assert "injected sandbox stage failure" in task.error
+    assert git(repo, "rev-parse", "HEAD") == original_head
+    assert git(repo, "status", "--porcelain") == original_status
+    assert not (repo / "note.txt").exists()

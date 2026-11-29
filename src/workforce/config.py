@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import tomllib
 from ipaddress import ip_address
 from pathlib import Path
@@ -9,6 +10,13 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from workforce.hardware import detect_hardware, recommend_resources
+
+_SANDBOX_IMAGE = re.compile(
+    r"(?:sha256:[0-9a-f]{64}|"
+    r"(?:[a-z0-9]+(?:[._-][a-z0-9]+)*(?::[0-9]{1,5})?/)*"
+    r"[a-z0-9]+(?:[._-][a-z0-9]+)*@sha256:[0-9a-f]{64})\Z",
+    re.ASCII,
+)
 
 
 def default_context_tokens() -> int:
@@ -71,9 +79,11 @@ class WorkforceConfig(ModelLimits):
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "qwen2.5-coder:3b"
     project_path: Path | None = None
+    sandbox_image: str | None = None
     state_dir: Path = Path.home() / ".local" / "state" / "local-ai-workforce"
     max_concurrency: int = Field(default=1, ge=1, le=4)
-    max_agent_steps: int = Field(default=8, ge=1, le=24)
+    # Zero means no per-agent step cap; workflow model budgets remain in force.
+    max_agent_steps: int = Field(default=0, ge=0, le=10000)
     max_revisions: int = Field(default=2, ge=0, le=5)
     workflow_max_model_calls: int = Field(default=32, ge=1, le=10000)
     workflow_max_requested_tokens: int = Field(default=262144, ge=1, le=1_000_000_000)
@@ -90,6 +100,13 @@ class WorkforceConfig(ModelLimits):
         local_ollama_url(value)
         return value
 
+    @field_validator("sandbox_image")
+    @classmethod
+    def validate_sandbox_image(cls, value: str | None) -> str | None:
+        if value is not None and (len(value) > 255 or not _SANDBOX_IMAGE.fullmatch(value)):
+            raise ValueError("sandbox_image must be a local sha256 image ID or repository@sha256 digest")
+        return value
+
     @classmethod
     def load(cls, path: Path | None = None) -> WorkforceConfig:
         config_path = path or Path.home() / ".config" / "local-ai-workforce" / "config.toml"
@@ -101,6 +118,7 @@ class WorkforceConfig(ModelLimits):
             "WORKFORCE_OLLAMA_BASE_URL": "ollama_base_url",
             "WORKFORCE_OLLAMA_MODEL": "ollama_model",
             "WORKFORCE_PROJECT_PATH": "project_path",
+            "WORKFORCE_SANDBOX_IMAGE": "sandbox_image",
             "WORKFORCE_MAX_CONCURRENCY": "max_concurrency",
             "WORKFORCE_MAX_AGENT_STEPS": "max_agent_steps",
             "WORKFORCE_MAX_REVISIONS": "max_revisions",

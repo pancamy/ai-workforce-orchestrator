@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import os
 import stat
-import subprocess
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from workforce import isolation
 from workforce.config import WorkforceConfig
+from workforce.sandbox_workspace import SandboxResult, SandboxWorkspace
 from workforce.schemas import ToolResult
 
 _SECURE_FILESYSTEM_SUPPORTED = (
@@ -23,12 +23,14 @@ _SECURE_FILESYSTEM_SUPPORTED = (
 class WorkspaceTools:
     """Filesystem and command tools confined to a configured project/worktree."""
 
-    def __init__(self, root: Path, config: WorkforceConfig, *, writable: bool | None = None):
+    def __init__(self, root: Path, config: WorkforceConfig, *, writable: bool | None = None,
+                 sandbox: SandboxWorkspace | None = None):
         self.root = root.expanduser().resolve(strict=True)
         root_stat = self.root.stat()
         self._root_identity = (root_stat.st_dev, root_stat.st_ino)
         self.config = config
         self.writable = config.allow_write if writable is None else writable
+        self.sandbox = sandbox
 
     def _path(self, relative: str) -> Path:
         candidate = (self.root / relative).resolve(strict=False)
@@ -99,6 +101,18 @@ class WorkspaceTools:
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise PermissionError("Only regular files with a single link are permitted")
         return info
+
+    def _refresh_root_identity_after_sandbox_exchange(self) -> None:
+        """Adopt the new inode after the trusted backend atomically exchanged this directory."""
+        current = os.stat(self.root, follow_symlinks=False)
+        if not stat.S_ISDIR(current.st_mode):
+            raise PermissionError("Sandbox workspace root became a symlink or non-directory")
+        if current.st_uid != os.geteuid() or stat.S_IMODE(current.st_mode) != 0o700:
+            raise PermissionError("Sandbox workspace root lost private ownership or mode")
+        parent = self.root.parent.stat()
+        if parent.st_uid != os.geteuid() or stat.S_IMODE(parent.st_mode) != 0o700:
+            raise PermissionError("Sandbox workspace parent lost private ownership or mode")
+        self._root_identity = (current.st_dev, current.st_ino)
 
     def _list_files(self, relative: str) -> str:
         parts = self._parts(relative)
@@ -176,7 +190,17 @@ class WorkspaceTools:
             if name == "write_file":
                 if not self.writable:
                     raise PermissionError("Write permission is disabled; explicitly enable allow_write")
-                return ToolResult(ok=True, output=self._write_file(str(arguments["path"]), str(arguments["content"])))
+                path = str(arguments["path"])
+                content = str(arguments["content"])
+                try:
+                    current = self._read_file(path)
+                except (FileNotFoundError, UnicodeDecodeError):
+                    current = None
+                if current == content:
+                    return ToolResult(ok=True, output="File is already up to date; no changes made",
+                                      metadata={"changed": False})
+                output = self._write_file(path, content)
+                return ToolResult(ok=True, output=output, metadata={"changed": True})
             if name == "run_tests":
                 if not self.config.allow_tests:
                     raise PermissionError("Test execution is disabled; explicitly enable allow_tests")
@@ -184,12 +208,16 @@ class WorkspaceTools:
             if name in {"git_status", "git_diff"}:
                 if not self.config.allow_git:
                     raise PermissionError("Git inspection is disabled; explicitly enable allow_git")
-                args = ["status", "--short"] if name == "git_status" else ["diff", "--cached", "--"] if arguments.get("staged") else ["diff", "--"]
-                return self._command(["git", *args])
+                if name == "git_status":
+                    return self.sandbox_operation("git_status")
+                head = self.sandbox_operation("git_head")
+                if not head.ok:
+                    return head
+                return self.sandbox_operation("git_diff", base=head.output.strip())
             if name == "git_stage":
                 if not self.config.allow_git:
                     raise PermissionError("Git operations are disabled; explicitly enable allow_git")
-                return self._command(["git", "add", "-A"])
+                return self.sandbox_operation("git_stage", paths=["."])
             if name == "git_commit":
                 if not self.config.allow_git:
                     raise PermissionError("Git operations are disabled; explicitly enable allow_git")
@@ -202,32 +230,48 @@ class WorkspaceTools:
         target = self._path(path)
         if not target.exists():
             raise FileNotFoundError(path)
-        return self._command([os.fspath(Path(os.sys.executable)), "-m", "pytest", "-q",
-                      "-p", "no:cacheprovider", os.fspath(target)])
+        relative = target.relative_to(self.root).as_posix() or "."
+        return self.sandbox_operation("pytest", target=relative)
 
-    def _command(self, args: list[str]) -> ToolResult:
-        isolation.require_isolated_execution()
-        try:
-            completed = subprocess.run(args, cwd=self.root, capture_output=True, text=True,
-                                       timeout=self.config.command_timeout_seconds, check=False,
-                                       env={"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", ""),
-                                            "LANG": "C.UTF-8", "PYTHONNOUSERSITE": "1",
-                                            "PYTHONDONTWRITEBYTECODE": "1"})
-            output = (completed.stdout + completed.stderr)[-12000:]
-            return ToolResult(ok=completed.returncode == 0, output=output or f"Exit code {completed.returncode}",
-                              metadata={"returncode": completed.returncode, "argv": args})
-        except subprocess.TimeoutExpired as exc:
-            return ToolResult(ok=False, output=f"Command timed out after {exc.timeout}s")
+    def sandbox_operation(self, operation: str, **arguments) -> ToolResult:
+        """Execute a fixed backend operation against this private task snapshot."""
+        image = isolation.require_isolated_execution(self.config.sandbox_image)
+        if self.sandbox is None or self.sandbox.image != image:
+            raise PermissionError("A sandbox client bound to the configured image is required")
+        result = self.sandbox.run(self.root, operation, **arguments)
+        # run_operation imports the container result by atomic directory exchange,
+        # so the root inode changes on each successful transport, including pytest failure.
+        self._refresh_root_identity_after_sandbox_exchange()
+        return self._result(result)
 
     def _commit(self, message: str) -> ToolResult:
-        isolation.require_isolated_execution()
         if not message.strip() or "\n" in message or "\r" in message:
             raise ValueError("Commit message must be one non-empty line")
-        branch = subprocess.run(["git", "branch", "--show-current"], cwd=self.root, capture_output=True,
-                                text=True, timeout=15, check=True).stdout.strip()
+        branch_result = self.sandbox_operation("git_branch_current")
+        if not branch_result.ok:
+            return branch_result
+        branch = branch_result.output.strip()
         if not branch.startswith("workforce/"):
             raise PermissionError("Agents may commit only on workforce/* task branches")
-        added = self._command(["git", "add", "-A"])
+        added = self.sandbox_operation("git_stage", paths=["."])
         if not added.ok:
             return added
-        return self._command(["git", "commit", "-m", message])
+        return self.sandbox_operation("git_commit", message=message)
+
+    @staticmethod
+    def _result(result: SandboxResult) -> ToolResult:
+        stdout = result.stdout.decode("utf-8", "replace")
+        stderr = result.stderr.decode("utf-8", "replace")
+        output = (stdout + stderr)[-12000:]
+        if result.timed_out:
+            output = f"Sandbox operation timed out. {output}".strip()
+        if result.cleanup_error:
+            output = f"{output}\n{result.cleanup_error}".strip()
+        if result.exit_code != 0 and not output:
+            output = f"Sandbox operation exited with code {result.exit_code}"
+        return ToolResult(
+            ok=result.exit_code == 0 and not result.timed_out and result.cleanup_error is None,
+            output=output,
+            metadata={"operation": result.operation, "returncode": result.exit_code,
+                      "timed_out": result.timed_out, "cleanup_error": result.cleanup_error},
+        )

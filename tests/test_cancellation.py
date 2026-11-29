@@ -14,6 +14,8 @@ from workforce.database import Database, RunAlreadyActive, RunNotActive
 from workforce.employees import EMPLOYEES
 from workforce.schemas import Task, ToolResult, WorkflowStatus
 
+TEST_IMAGE = "sha256:" + "a" * 64
+
 
 def _compete_for_run(path, start, results):
     db = Database(Path(path))
@@ -189,6 +191,16 @@ def test_agent_checks_after_last_tool_and_preserves_evidence(tmp_path):
     db.finalize_run(run.id, token, WorkflowStatus.CANCELLED)
 
 
+def test_unlimited_agent_still_acknowledges_cancellation(tmp_path):
+    db = Database(tmp_path / "state.sqlite")
+    run, token = db.acquire_run("objective")
+    model, tools = Model(), Tools(db.request_cancellation)
+    result = make_agent(db, model, tools, steps=0).execute(Task(title="t", description="d"), run_id=run.id)
+    assert result.status == "cancelled"
+    assert model.calls == tools.calls == 1
+    db.finalize_run(run.id, token, WorkflowStatus.CANCELLED)
+
+
 def test_agent_rejects_missing_or_inactive_run(tmp_path):
     task = Task(title="t", description="d")
     with pytest.raises(ValueError):
@@ -200,7 +212,7 @@ def test_agent_rejects_missing_or_inactive_run(tmp_path):
 
 def setup_cli(tmp_path, monkeypatch, graph_type):
     db = Database(tmp_path / "state.sqlite")
-    cfg = WorkforceConfig(state_dir=tmp_path)
+    cfg = WorkforceConfig(state_dir=tmp_path, sandbox_image=TEST_IMAGE)
 
     class ReadyModel:
         def available(self):
@@ -210,6 +222,7 @@ def setup_cli(tmp_path, monkeypatch, graph_type):
             return self
 
     monkeypatch.setattr(cli, "services", lambda: (cfg, db, ReadyModel()))
+    monkeypatch.setattr(cli, "sandbox_runtime_status", lambda image: (bool(image), "mock sandbox ready"))
     monkeypatch.setattr(cli, "require_project", lambda config: tmp_path)
     monkeypatch.setattr(cli, "ProjectConnector", lambda *args: object())
     monkeypatch.setattr(cli, "WorkforceGraph", graph_type)

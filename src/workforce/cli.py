@@ -10,7 +10,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from workforce import __version__
+from workforce import __version__, isolation
 from workforce.config import WorkforceConfig
 from workforce.connector import ProjectConnector
 from workforce.database import Database, RunAlreadyActive
@@ -19,6 +19,8 @@ from workforce.employees import EMPLOYEES
 from workforce.graph import WorkforceGraph
 from workforce.hardware import detect_hardware
 from workforce.llm import OllamaProvider
+from workforce.sandbox_lab import SandboxLabError, run_python
+from workforce.sandbox_workspace import SandboxWorkspace, SandboxWorkspaceError
 from workforce.schemas import TaskStatus, WorkflowStatus, utc_now
 
 app = typer.Typer(name="workforce", help="Local autonomous AI software workforce", no_args_is_help=True)
@@ -32,6 +34,15 @@ def services() -> tuple[WorkforceConfig, Database, OllamaProvider]:
         context_tokens=config.ollama_context_tokens, output_tokens=config.ollama_output_tokens,
         max_input_bytes=config.ollama_max_input_bytes, max_output_bytes=config.ollama_max_output_bytes,
         num_threads=config.ollama_num_threads)
+
+
+def sandbox_runtime_status(image: str | None) -> tuple[bool, str]:
+    try:
+        configured = isolation.require_isolated_execution(image)
+        runtime = SandboxWorkspace(configured, timeout=20).verify_runtime()
+        return True, f"{configured} ({runtime['git']}, pytest available, uid 65534)"
+    except (PermissionError, SandboxWorkspaceError, ValueError) as exc:
+        return False, str(exc)
 
 
 def require_project(config: WorkforceConfig) -> Path:
@@ -49,10 +60,13 @@ def require_project(config: WorkforceConfig) -> Path:
 @app.command()
 def start() -> None:
     """Check readiness and initialize persistent local state."""
-    _config, db, model = services()
+    config, db, model = services()
     ready, detail = model.available()
-    console.print(Panel(f"Local AI Workforce {__version__}\nState: {db.path}\nModel: {detail}", title="Readiness"))
-    if not ready:
+    sandbox_ready, sandbox_detail = sandbox_runtime_status(config.sandbox_image)
+    console.print(Panel(
+        f"Local AI Workforce {__version__}\nState: {db.path}\nModel: {detail}\n"
+        f"Sandbox: {sandbox_detail}", title="Readiness"))
+    if not ready or not sandbox_ready:
         raise typer.Exit(1)
 
 
@@ -103,18 +117,57 @@ def health() -> None:
     cfg, db, model = services()
     hardware = detect_hardware()
     ready, detail = model.available()
+    sandbox_ready, sandbox_detail = sandbox_runtime_status(cfg.sandbox_image)
     console.print(f"Model: {detail}")
+    console.print(f"Sandbox image: {sandbox_detail}")
     console.print(f"State database: {db.path}")
     console.print(f"Memory: {hardware.memory_bytes or 'unknown'} bytes; CPUs: {hardware.cpu_count or 'unknown'}")
     console.print(f"Configured concurrency: {cfg.max_concurrency}; actual workflow concurrency: 1")
-    console.print("Repository execution: disabled (validated isolation backend unavailable)")
-    if not ready:
+    console.print("Sandbox isolation is defense in depth, not a security validation claim.")
+    if not ready or not sandbox_ready:
         raise typer.Exit(1)
+
+
+@app.command("sandbox-check")
+def sandbox_check(image: str = typer.Argument(..., help="Trusted local Python image pinned by sha256 digest")) -> None:
+    """Run experimental synthetic probes; this does not enable the workforce."""
+    probe = '''import json, os, socket
+result = {"uid": os.getuid()}
+try:
+    open("/workforce-sandbox-probe", "w").write("x")
+    result["root_write"] = True
+except OSError:
+    result["root_write"] = False
+try:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.connect(("192.0.2.1", 9))
+    result["external_route"] = True
+except OSError:
+    result["external_route"] = False
+print(json.dumps(result))
+'''
+    try:
+        result = run_python(probe, image, timeout=20)
+        if result.timed_out or result.exit_code != 0 or result.cleanup_error:
+            raise SandboxLabError("Container probe failed or cleanup did not complete")
+        response = json.loads(result.stdout)
+        if response != {"uid": 65534, "root_write": False, "external_route": False}:
+            raise SandboxLabError("Container probe did not meet expected restrictions")
+    except (SandboxLabError, ValueError, UnicodeDecodeError) as exc:
+        console.print(f"[red]Sandbox diagnostic failed: {exc}[/red]")
+        raise typer.Exit(1) from exc
+    console.print("Experimental probes passed; this is not security validation and does not configure "
+                  "the production sandbox image.")
 
 
 @app.command()
 def run(objective: str = typer.Argument(..., help="Software maintenance objective")) -> None:
     config, db, model = services()
+    try:
+        isolation.require_isolated_execution(config.sandbox_image)
+    except PermissionError as exc:
+        console.print(f"[red]Cannot run: {exc}[/red]")
+        raise typer.Exit(1) from exc
     require_project(config)
     ready, detail = model.available()
     if not ready:

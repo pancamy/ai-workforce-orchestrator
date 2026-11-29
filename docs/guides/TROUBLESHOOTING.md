@@ -1,10 +1,10 @@
 # Troubleshooting
 
-Start with `workforce status`, `workforce health`, `workforce config`, `workforce tasks` and `workforce report`. `status` shows the active run or, if none exists, the latest one; task and event output can include older records. `health` reports model readiness and explicitly says repository execution is disabled. See the [CLI guide](CLI_GUIDE.md) and [security boundaries](../reference/SECURITY.md).
+Start with `workforce status`, `workforce health`, `workforce config`, `workforce tasks` and `workforce report`. `status` shows the active run or, if none exists, the latest one; task and event output can include older records. `health` checks Ollama and the digest-pinned sandbox image runtime. See the [CLI guide](CLI_GUIDE.md) and [security boundaries](../reference/SECURITY.md).
 
 ## Run fails with an isolation error
 
-`Repository subprocess execution is disabled: a validated isolation backend is not available` is the expected fail-closed behavior, even when write, Git and test flags are enabled. With valid project and model preflight, the CLI prints a run ID, reports the error, exits nonzero, persists a `failed` run and releases the active lock. It stops before planning, so no tasks or worktrees are created by that run. `workforce report` normally includes a `workflow_error` event. Do not bypass or mock the gate to run against real or sensitive repositories; a worktree is not a sandbox.
+`Sandbox execution requires sandbox_image configured as a digest-pinned image` means no sandbox image was configured. Set it to the immutable ID of a locally built, trusted image containing Python, Git and pytest. If preflight says the image or runtime is unavailable, inspect it locally and verify `workforce health`; the application does not pull images. Use only a disposable Git repository until security review is complete. A Git worktree alone is not isolation.
 
 If there is no new run record, look at the preceding message: project validation, model availability and the single-active-run check happen before run acquisition. A read-only warning is not the isolation error, and changing `allow_write` will not fix it.
 

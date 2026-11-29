@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from workforce.config import WorkforceConfig
+from workforce.sandbox_workspace import SandboxWorkspace
 from workforce.tools import WorkspaceTools
 
 
@@ -15,11 +16,13 @@ class ProjectConnector:
         self.config = config
         self.repository = config.project_path.expanduser().resolve(strict=True)
         self.worktree_root = (worktree_root or config.state_dir / "worktrees").expanduser().resolve()
+        self.sandbox = (SandboxWorkspace(config.sandbox_image, timeout=config.command_timeout_seconds)
+                if config.sandbox_image else None)
         if not self.repository.is_dir() or not (self.repository / ".git").exists():
             raise ValueError("Configured project_path must be a Git repository")
 
-    def tools_for(self, authorized_worktree: Path) -> WorkspaceTools:
+    def tools_for(self, authorized_worktree: Path, *, sandbox: SandboxWorkspace | None = None) -> WorkspaceTools:
         root = authorized_worktree.resolve(strict=True)
         if root == self.repository or self.worktree_root not in root.parents:
-            raise PermissionError("Agents may access only task worktrees inside the configured worktree root")
-        return WorkspaceTools(root, self.config)
+            raise PermissionError("Agents may access only private task snapshots inside the configured worktree root")
+        return WorkspaceTools(root, self.config, sandbox=sandbox or self.sandbox)

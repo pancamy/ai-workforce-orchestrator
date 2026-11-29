@@ -26,7 +26,7 @@ def test_director_prompt_preserves_scope_and_explains_zero_based_dependencies():
 
     system, prompt = model.complete.call_args.args
     assert "valid JSON" in system and "do not claim work was done" in system
-    assert "1-3 concise tasks" in prompt
+    assert "at most three concise tasks" in prompt
     assert "0-indexed" in prompt and "only to earlier tasks" in prompt
     assert "task 0 has []" in prompt and "task 1 may have [0]" in prompt
     assert "task 2 may have [0,1]" in prompt and "independent tasks" in prompt
@@ -84,6 +84,8 @@ def test_employee_prompt_and_real_result_lead_to_done():
         assert "without ok=true" in prompt and "safety constraints" in prompt
     assert "Step 1/4" in first and "Step 2/4" in second
     assert "list_files ok=True: sample.txt" in second
+    assert 'read_file: {"path":"relative/file.py"}' in first
+    assert "write_file:" not in first
 
 
 def test_employee_failed_action_is_reported_as_unverified():
@@ -103,11 +105,25 @@ def test_employee_failed_action_is_reported_as_unverified():
     assert "correct it using permitted tools or report blocked" in prompt
 
 
-def test_employee_does_not_force_completion_on_repeated_tool_calls():
+def test_employee_loop_guard_does_not_force_completion_or_repeat_identical_tool():
     model, tools = Mock(spec=["complete"]), Mock(spec=["dispatch"])
     model.complete.return_value = json.dumps({"tool": "list_files", "arguments": {"path": "."}})
     tools.dispatch.return_value = SimpleNamespace(ok=True, output="sample.txt")
-    result = EmployeeAgent(EMPLOYEES["software_architect"], model, tools, 2).execute(
+    result = EmployeeAgent(EMPLOYEES["software_architect"], model, tools, 0).execute(
         Task(title="List files", description="List workspace files"))
-    assert result.status == "budget_exhausted"
-    assert model.complete.call_count == tools.dispatch.call_count == 2
+    assert result.status == "incomplete"
+    assert model.complete.call_count == 3
+    assert tools.dispatch.call_count == 1
+    assert not result.actions[-1]["ok"]
+    assert "Loop guard" in result.actions[-1]["output"]
+
+
+def test_developer_prompt_includes_exact_write_contract():
+    model, tools = Mock(spec=["complete"]), Mock(spec=["dispatch"])
+    model.complete.return_value = json.dumps({"tool": "done", "summary": "No change requested."})
+    task = Task(title="Inspect", description="Review the function", role="python_developer")
+    EmployeeAgent(EMPLOYEES["python_developer"], model, tools, 1).execute(task)
+    prompt = model.complete.call_args.args[1]
+    assert 'read_file: {"path":"relative/file.py"}' in prompt
+    assert 'write_file: {"path":"relative/file.py","content":"complete replacement text"}' in prompt
+    assert "read the relevant file once, then use write_file" in prompt

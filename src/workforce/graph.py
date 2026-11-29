@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import subprocess
 from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -13,7 +12,7 @@ from workforce.director import Director
 from workforce.employees import EMPLOYEES
 from workforce.git_worktree import GitWorktrees
 from workforce.llm import ModelProvider, parse_json_response
-from workforce.schemas import ApprovalRequest, Message, Task, TaskStatus, utc_now
+from workforce.schemas import ApprovalRequest, Message, Task, TaskStatus, ToolResult, utc_now
 
 
 class WorkflowState(TypedDict, total=False):
@@ -54,7 +53,11 @@ class WorkforceGraph:
         self.compiled = graph.compile()
 
     def invoke(self, objective: str) -> dict:
-        isolation.require_isolated_execution()
+        image = getattr(getattr(self.connector, "config", None), "sandbox_image", None)
+        isolation.require_isolated_execution(image)
+        if self.connector.sandbox is None:
+            raise PermissionError("A configured sandbox runtime is required before workflow planning")
+        self.connector.sandbox.verify_runtime()
         self._tasks = []
         try:
             self._check_cancelled()
@@ -84,7 +87,7 @@ class WorkforceGraph:
         return {"tasks": tasks}
 
     def _execute(self, state: WorkflowState) -> dict:
-        isolation.require_isolated_execution()
+        isolation.require_isolated_execution(self.connector.config.sandbox_image)
         results: list[dict] = []
         if not self.connector.config.allow_git:
             for task in state["tasks"]:
@@ -95,8 +98,24 @@ class WorkforceGraph:
                 results.append({"task_id": task.id, "status": "blocked", "summary": task.error})
             return {"results": results}
 
-        worktrees = GitWorktrees(self.connector.repository, self.worktree_root)
-        previous_branch = "HEAD"
+        worktrees = GitWorktrees(
+            self.connector.repository,
+            self.worktree_root,
+            self.connector.config.sandbox_image,
+            timeout=self.connector.config.command_timeout_seconds,
+        )
+        try:
+            worktrees.initialize()
+        except Exception as exc:  # noqa: BLE001 - sandbox setup failure must stop execution
+            for task in state["tasks"]:
+                task.status = TaskStatus.FAILED
+                task.error = f"Could not initialize sandbox source snapshot: {type(exc).__name__}: {exc}"
+                task.updated_at = utc_now()
+                self.database.save_task(task)
+                results.append({"task_id": task.id, "status": "failed", "summary": task.error})
+            return {"results": results}
+
+        previous_branch = "main"
         for task in state["tasks"]:
             self._check_cancelled()
             dependencies = [self.database.get_task(dep) for dep in task.dependencies]
@@ -111,14 +130,15 @@ class WorkforceGraph:
                 continue
 
             try:
-                base_commit = subprocess.run(
-                    ["git", "-C", str(self.connector.repository), "rev-parse", "--verify",
-                     f"{previous_branch}^{{commit}}"], capture_output=True, text=True,
-                    timeout=15, check=True).stdout.strip()
                 worktree, branch = worktrees.create(task.id, previous_branch)
-            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                tools = self.connector.tools_for(worktree, sandbox=worktrees.sandbox)
+                base_result = tools.sandbox_operation("git_head")
+                if not base_result.ok or not base_result.output.strip():
+                    raise RuntimeError(f"Could not read sandbox base commit: {base_result.output}")
+                base_commit = base_result.output.strip()
+            except Exception as exc:  # noqa: BLE001 - sandbox operation failures fail the task closed
                 task.status = TaskStatus.FAILED
-                task.error = f"Could not create isolated worktree: {exc}"
+                task.error = f"Could not create private sandbox task branch: {type(exc).__name__}: {exc}"
                 task.updated_at = utc_now()
                 self.database.save_task(task)
                 results.append({"task_id": task.id, "status": "failed", "summary": task.error})
@@ -127,7 +147,6 @@ class WorkforceGraph:
             task.branch = branch
             task.status = TaskStatus.ACCEPTED
             self.database.save_task(task)
-            tools = self.connector.tools_for(worktree)
             self.database.add_message(Message(task_id=task.id, sender="director", recipient=task.role,
                                               kind="assignment", content=task.description,
                                               payload={"branch": branch, "dependencies": task.dependencies}))
@@ -160,29 +179,59 @@ class WorkforceGraph:
                 stage = tools.dispatch("git_stage", {})
                 self._check_cancelled()
                 if stage.ok:
-                    diff_process = subprocess.run(["git", "diff", base_commit, "--"], cwd=worktree,
-                                                  capture_output=True, text=True, timeout=30, check=False)
-                    diff_output = diff_process.stdout + diff_process.stderr
-                    diff_ok = diff_process.returncode == 0
+                    diff_result = tools.sandbox_operation("git_diff", base=base_commit)
+                    diff_output = diff_result.output
+                    diff_ok = diff_result.ok
                 else:
                     diff_output, diff_ok = stage.output, False
+                has_change = bool(diff_output.strip())
+                diff_complete = len(diff_output) <= 10000
                 self.database.add_message(Message(task_id=task.id, sender="director", recipient="code_reviewer",
                                                   kind="review_request", content="Review implementation and evidence",
                                                   payload={"diff": diff_output[:10000], "actions": execution.actions}))
+                self.database.add_message(Message(task_id=task.id, sender="director", recipient="qa_engineer",
+                                                  kind="qa_request", content="Run the authorized test suite"))
+                before_head = tools.sandbox_operation("git_head")
+                before_status = tools.sandbox_operation("git_status")
+                analysis_only_roles = {"software_architect", "code_reviewer", "security_reviewer",
+                                       "model_evaluator", "quant_researcher"}
+                analysis_only = not has_change and task.role in analysis_only_roles
+                if analysis_only and before_head.ok and before_status.ok:
+                    qa = ToolResult(ok=True, output="QA not applicable: analysis-only task made no changes.")
+                elif before_head.ok and before_status.ok:
+                    qa = tools.dispatch("run_tests", {})
+                    self._check_cancelled()
+                    after_head = tools.sandbox_operation("git_head")
+                    after_status = tools.sandbox_operation("git_status")
+                    if (not after_head.ok or not after_status.ok
+                            or before_head.output.strip() != after_head.output.strip()
+                            or before_status.output.strip() != after_status.output.strip()):
+                        qa.ok = False
+                        qa.output += "\nQA changed the staged/unstaged worktree; review and QA must be repeated."
+                else:
+                    qa = ToolResult(
+                        ok=False,
+                        output="QA was not run because sandbox Git head/status could not be inspected.",
+                    )
+                self.database.add_message(Message(task_id=task.id, sender="qa_engineer", recipient="director",
+                                                  kind="qa_result", content=qa.output[:4000],
+                                                  payload={"ok": qa.ok, "metadata": qa.metadata}))
+                self.database.event("qa_result", {"ok": qa.ok, "output": qa.output[-4000:]}, task.id)
+
                 review_ok = False
                 review_text = ""
                 action_evidence = any(action.get("ok") for action in execution.actions)
                 analysis_roles = {"software_architect", "qa_engineer", "code_reviewer",
                                   "security_reviewer", "model_evaluator", "quant_researcher"}
-                has_change = bool(diff_output.strip())
-                diff_complete = len(diff_output) <= 10000
                 try:
                     review = parse_json_response(self.model.complete(
                         EMPLOYEES["code_reviewer"].instructions,
-                        f"Review the change diff and execution evidence for correctness, regression risk, and tests. "
+                        f"Review the change diff, execution evidence, and QA result for correctness, "
+                        f"regression risk, and tests. "
                         f"Return {{\"approved\":bool,\"findings\":str}}. Do not approve empty/unavailable diffs "
                         f"unless the task is analysis-only. Task: {task.description}\nDiff:\n{diff_output[:10000]}\n"
-                        f"Tool evidence: {execution.actions}\nAgent summary: {execution.summary}"))
+                        f"Tool evidence: {execution.actions}\nAgent summary: {execution.summary}\n"
+                        f"QA passed={qa.ok}; QA output:\n{qa.output[-4000:]}"))
                     review_ok = (review.get("approved") is True and diff_ok and diff_complete and action_evidence
                                  and (has_change or task.role in analysis_roles))
                     review_text = str(review.get("findings", ""))
@@ -200,33 +249,17 @@ class WorkforceGraph:
                                                   payload={"approved": review_ok}))
                 self.database.event("review", {"approved": review_ok, "findings": review_text}, task.id)
 
-                commit_ok = review_ok
-                if review_ok:
-                    changed = subprocess.run(["git", "status", "--porcelain"], cwd=worktree,
-                                             capture_output=True, text=True, timeout=15, check=True).stdout.strip()
-                    if changed:
+                commit_ok = review_ok and qa.ok
+                if commit_ok:
+                    status_before_commit = tools.sandbox_operation("git_status")
+                    if not status_before_commit.ok:
+                        commit_ok = False
+                        review_text += f" Git status failed: {status_before_commit.output}"
+                    elif len(status_before_commit.output.strip().splitlines()) > 1:
                         committed = tools.dispatch("git_commit", {"message": f"Workforce: {task.title[:60]}"})
                         commit_ok = committed.ok
                         if not commit_ok:
                             review_text += f" Commit failed: {committed.output}"
-
-                self.database.add_message(Message(task_id=task.id, sender="director", recipient="qa_engineer",
-                                                  kind="qa_request", content="Run the authorized test suite"))
-                before_qa = subprocess.run(["git", "rev-parse", "HEAD"], cwd=worktree,
-                                           capture_output=True, text=True, timeout=15, check=True).stdout.strip()
-                qa = tools.dispatch("run_tests", {})
-                self._check_cancelled()
-                after_qa = subprocess.run(["git", "rev-parse", "HEAD"], cwd=worktree,
-                                          capture_output=True, text=True, timeout=15, check=True).stdout.strip()
-                after_status = subprocess.run(["git", "status", "--porcelain"], cwd=worktree,
-                                              capture_output=True, text=True, timeout=15, check=True).stdout.strip()
-                if before_qa != after_qa or after_status:
-                    qa.ok = False
-                    qa.output += "\nQA changed the reviewed commit or worktree; review and QA must be repeated."
-                self.database.add_message(Message(task_id=task.id, sender="qa_engineer", recipient="director",
-                                                  kind="qa_result", content=qa.output[:4000],
-                                                  payload={"ok": qa.ok, "metadata": qa.metadata}))
-                self.database.event("qa_result", {"ok": qa.ok, "output": qa.output[-4000:]}, task.id)
 
                 if review_ok and qa.ok and commit_ok:
                     task.status = TaskStatus.COMPLETED

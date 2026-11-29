@@ -17,7 +17,7 @@ from workforce.llm import (
     WorkflowBudget,
     parse_json_response,
 )
-from workforce.schemas import Message, Task
+from workforce.schemas import Message, Task, ToolResult
 
 
 @pytest.fixture
@@ -179,6 +179,81 @@ def test_step_budget_stops_even_when_employee_repeatedly_requests_denied_tool():
     assert len(result.actions) == model.complete.call_count == 3
     assert all(not action["ok"] for action in result.actions)
     tools.dispatch.assert_not_called()
+
+
+def test_identical_successful_tool_loop_stops_without_a_global_step_cap():
+    model, tools = Mock(spec=["complete"]), Mock()
+    decision = json.dumps({"tool": "list_files", "arguments": {}})
+    model.complete.return_value = decision
+    tools.dispatch.return_value = ToolResult(ok=True, output="calculator.py\ntest_calculator.py")
+
+    result = EmployeeAgent(EMPLOYEES["software_architect"], model, tools, 0).execute(
+        Task(title="Inspect", description="Inspect calculator files"))
+
+    assert result.status == "incomplete"
+    assert model.complete.call_count == 3
+    assert tools.dispatch.call_count == 1
+    assert result.actions[0]["ok"] is True
+    assert all(not action["ok"] for action in result.actions[1:])
+    assert "repeated an identical tool request twice" in result.summary
+
+
+def test_loop_guard_allows_different_tool_actions_and_completion():
+    model, tools = Mock(spec=["complete"]), Mock()
+    model.complete.side_effect = [
+        json.dumps({"tool": "list_files", "arguments": {}}),
+        json.dumps({"tool": "list_files", "arguments": {}}),
+        json.dumps({"tool": "read_file", "arguments": {"path": "calculator.py"}}),
+        json.dumps({"tool": "done", "summary": "Inspected calculator.py; implementation defect found."}),
+    ]
+    tools.dispatch.return_value = ToolResult(ok=True, output="calculator.py")
+    result = EmployeeAgent(EMPLOYEES["software_architect"], model, tools, 0).execute(
+        Task(title="Inspect", description="Inspect calculator files"))
+    assert result.status == "completed"
+    assert model.complete.call_count == 4
+    assert tools.dispatch.call_count == 2
+    assert [action["tool"] for action in result.actions] == ["list_files", "list_files", "read_file"]
+    assert [action["ok"] for action in result.actions] == [True, False, True]
+
+
+def test_loop_guard_allows_progress_after_blocking_repeated_tool():
+    model, tools = Mock(spec=["complete"]), Mock()
+    model.complete.side_effect = [
+        json.dumps({"tool": "list_files", "arguments": {"path": "."}}),
+        json.dumps({"tool": "list_files", "arguments": {"path": "."}}),
+        json.dumps({"tool": "read_file", "arguments": {"path": "calculator.py"}}),
+        json.dumps({"tool": "read_file", "arguments": {"path": "calculator.py"}}),
+        json.dumps({"tool": "write_file", "arguments": {"path": "calculator.py", "content": "def add(a, b): return a + b\n"}}),
+        json.dumps({"tool": "read_file", "arguments": {"path": "calculator.py"}}),
+        json.dumps({"tool": "done", "summary": "Updated calculator.py after inspecting it."}),
+    ]
+    tools.dispatch.side_effect = [
+        ToolResult(ok=True, output="calculator.py"),
+        ToolResult(ok=True, output="def add(a, b): return a - b\n"),
+        ToolResult(ok=True, output="Wrote calculator.py", metadata={"changed": True}),
+        ToolResult(ok=True, output="def add(a, b): return a + b\n"),
+    ]
+    result = EmployeeAgent(EMPLOYEES["python_developer"], model, tools, 0).execute(
+        Task(title="Fix addition", description="Fix calculator.py addition"))
+    assert result.status == "completed"
+    assert tools.dispatch.call_count == 3
+    assert [action["ok"] for action in result.actions] == [True, False, True, True]
+    assert result.files_changed == ["calculator.py"]
+
+
+def test_noop_write_does_not_count_as_a_workspace_change(tmp_path):
+    from workforce.config import WorkforceConfig
+    from workforce.tools import WorkspaceTools
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "calculator.py").write_text("def add(a, b): return a + b\n", encoding="utf-8")
+    tools = WorkspaceTools(root, WorkforceConfig(allow_write=True), writable=True)
+    result = tools.dispatch("write_file", {
+        "path": "calculator.py", "content": "def add(a, b): return a + b\n"})
+    assert result.ok
+    assert result.metadata == {"changed": False}
+    assert "no changes" in result.output
 
 
 def test_message_persistence_and_prompt_are_bounded(tmp_path):

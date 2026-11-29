@@ -1,33 +1,37 @@
 # Local AI Workforce
 
-A local-first software engineering workforce prototype. The CLI uses Ollama, LangGraph and SQLite. **Repository execution is disabled until a validated sandbox is implemented; Git worktrees alone are not a sandbox.** This repository implements the Workforce platform only; StockMindAI was not inspected or changed. Phase 1 is not complete or safe for unattended use on real projects. See the [Phase 1 core report](docs/reports/PHASE_1_CORE_REPORT.md).
+A local-first software engineering workforce preview. The CLI uses Ollama, LangGraph, SQLite and a digest-pinned Docker sandbox for repository operations. A disposable live end-to-end task has passed. **This is not independently security-certified and is not approved for StockMindAI or sensitive/production repositories.** StockMindAI was not accessed or changed. See the [Phase 2 acceptance report](docs/reports/FINAL_ACCEPTANCE_REPORT.md).
 
 ## Requirements
 
 - macOS on Apple Silicon or Intel; Python 3.11+ (environment observed here: Apple Silicon, macOS 26.5.1, 8 GiB unified memory; Python 3.12 is available).
 - Git and Ollama installed separately.
+- Docker Desktop running locally, with the Workforce sandbox image built as described in [the sandbox guide](docs/guides/SANDBOX_EKSPERIMENTAL.md).
 - A local Ollama model. On this 8 GiB machine, start with a small quantized coding model such as `qwen2.5-coder:3b`; larger models may exhaust memory. The default model name is configurable.
 
 ## Install
 
+Panduan langkah demi langkah dalam Bahasa Indonesia: [Panduan penggunaan](docs/guides/PANDUAN_PENGGUNAAN.md).
+
 1. Install Ollama from its official macOS distribution and start its local service.
 2. Pull a model you have enough memory to run, e.g. `ollama pull qwen2.5-coder:3b`.
 3. From this directory, create a Python 3.11+ virtual environment, activate it, and install with `python -m pip install -e '.[dev]'`.
-4. Check `workforce start` and `workforce employees`.
-5. Set the project connector only to a disposable Git repository created for testing. Do not connect a real project until the security limitations are addressed.
-6. Review the [security guide](docs/reference/SECURITY.md). Enabling Git or tests in configuration does not bypass the execution safety gate.
+4. Build the sandbox image using [the sandbox guide](docs/guides/SANDBOX_EKSPERIMENTAL.md), then configure `sandbox_image` with the immutable local image ID.
+5. Check `workforce start` and `workforce employees`.
+6. Configure a project path only to a disposable Git repository.
+7. After reviewing [security boundaries](docs/reference/SECURITY.md), explicitly enable `allow_write`, `allow_git`, and `allow_tests` only for disposable tests. Do not connect StockMindAI, production, or sensitive code before independent security review.
 
 ## CLI
 
 - `workforce start` checks Ollama/model availability and initializes local state.
 - `workforce status`, `health`, `employees`, `tasks`, `report` show readiness and persisted state.
-- `workforce run "..."` currently fails closed before planning because a validated isolation backend is unavailable.
+- `workforce run "..."` runs through the configured isolated container when Docker/image/project/permissions are ready. Verify only on disposable repositories; security acceptance remains limited.
 - `workforce approve TASK_ID` / `reject TASK_ID` records a human decision.
 - `workforce config` shows configuration; `workforce config set FIELD VALUE` changes a setting.
-- `workforce stop` requests cooperative cancellation; an in-progress blocking call is not interrupted. `workforce recover RUN_ID` manually abandons a run after the operator verifies its process and children have stopped; it does not resume a workflow.
+- `workforce stop` requests cooperative cancellation; an in-progress blocking call is not immediately interrupted. `workforce recover RUN_ID` manually abandons a run after the operator verifies its process and children have stopped; it does not resume a workflow.
 
 See the [documentation index](docs/README.md) for installation, CLI, model configuration, employee roster, architecture, security and the [Phase 2 acceptance report](docs/reports/FINAL_ACCEPTANCE_REPORT.md). The acceptance decision is **NOT READY**.
 
 ## Verification
 
-Run `pytest`. Some tests deliberately mock the safety gate for trusted disposable repositories; these tests do not demonstrate sandbox isolation. The production path uses the configured local Ollama server. Live autonomous end-to-end execution has not been verified. See the [Phase 1 report](docs/reports/PHASE_1_CORE_REPORT.md).
+Run `pytest`. Offline integration tests may mock the sandbox backend and do not demonstrate isolation. One live end-to-end Ollama workflow and CLI run passed on a disposable repository using the local Docker image; broader security/revision reliability is unverified. Read the [Phase 2 acceptance report](docs/reports/FINAL_ACCEPTANCE_REPORT.md) before use.

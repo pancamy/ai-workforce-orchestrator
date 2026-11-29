@@ -228,7 +228,7 @@ def test_process_death_rolls_back_uncommitted_work_and_requires_manual_recovery(
 
 def test_interruption_finalizes_cli_run_without_calling_real_project(tmp_path, monkeypatch):
     db = Database(tmp_path / "state.sqlite")
-    config = WorkforceConfig(state_dir=tmp_path)
+    config = WorkforceConfig(state_dir=tmp_path, sandbox_image="sha256:" + "a" * 64)
 
     class Model:
         def available(self):
@@ -245,6 +245,7 @@ def test_interruption_finalizes_cli_run_without_calling_real_project(tmp_path, m
             raise KeyboardInterrupt()
 
     monkeypatch.setattr(cli, "services", lambda: (config, db, Model()))
+    monkeypatch.setattr(cli, "sandbox_runtime_status", lambda image: (bool(image), "mock sandbox ready"))
     monkeypatch.setattr(cli, "require_project", lambda config: tmp_path)
     monkeypatch.setattr(cli, "ProjectConnector", lambda *args: object())
     monkeypatch.setattr(cli, "WorkforceGraph", InterruptedGraph)

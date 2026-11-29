@@ -1,9 +1,11 @@
 import os
+import subprocess
 
 import pytest
 
 import workforce.tools as tools_module
 from workforce.config import WorkforceConfig
+from workforce.sandbox_workspace import SandboxResult, SandboxWorkspace
 from workforce.tools import WorkspaceTools
 
 
@@ -51,6 +53,37 @@ def test_read_permission_can_be_disabled(tmp_path):
     result = WorkspaceTools(root, WorkforceConfig(allow_read=False)).dispatch(
         "read_file", {"path": "example.txt"})
     assert not result.ok
+
+
+def test_sandbox_workspace_atomic_exchange_refreshes_safe_root_identity(tmp_path):
+    import os
+
+    from workforce.sandbox_workspace import SandboxResult
+
+    parent = tmp_path / "private"
+    parent.mkdir(mode=0o700)
+    parent.chmod(0o700)
+    root = parent / "source"
+    root.mkdir(mode=0o700)
+    root.chmod(0o700)
+    (root / "before.txt").write_text("old", encoding="utf-8")
+
+    class ExchangingSandbox:
+        image = "sha256:" + "a" * 64
+
+        def run(self, workspace, operation, **arguments):
+            old = parent / "old-source"
+            workspace.rename(old)
+            workspace.mkdir(mode=0o700)
+            (workspace / "after.txt").write_text("new", encoding="utf-8")
+            return SandboxResult(operation, b"", b"", 0, False, False, False, "container")
+
+    tools = WorkspaceTools(root, WorkforceConfig(sandbox_image=ExchangingSandbox.image),
+                           sandbox=ExchangingSandbox())
+    result = tools.sandbox_operation("git_status")
+    assert result.ok
+    assert tools.dispatch("read_file", {"path": "after.txt"}).output == "new"
+    assert os.path.samefile(tools.root, root)
 
 
 @pytest.fixture
@@ -190,9 +223,10 @@ def test_swap_after_file_open_cannot_redirect_write(workspace, tmp_path, monkeyp
         return fd
 
     monkeypatch.setattr(os, "open", racing_open)
-    assert tools.dispatch("write_file", {"path": "victim", "content": "changed"}).ok
+    result = tools.dispatch("write_file", {"path": "victim", "content": "changed"})
+    assert not result.ok  # The attacker-controlled symlink swap is rejected fail-closed.
     assert swapped and victim.is_symlink() and outside.read_text() == "outside"
-    assert (root / "displaced").read_text() == "changed"
+    assert (root / "displaced").read_text() == "original"
 
 
 def test_read_limit_enforced_when_file_grows_after_stat(workspace, monkeypatch):
@@ -223,3 +257,64 @@ def test_workspace_root_replacement_is_rejected(workspace):
     for operation in ("read_file", "list_files", "write_file"):
         assert not tools.dispatch(operation, {"path": "file", "content": "x"}).ok
     assert (root / "file").read_text() == "replacement"
+
+
+def test_git_and_test_tools_use_sandbox_operations_only(tmp_path, monkeypatch):
+    root = tmp_path / "private-task"
+    root.mkdir(mode=0o700)
+    root.chmod(0o700)
+    (root / "test_sample.py").write_text("def test_sample():\n    assert True\n", encoding="utf-8")
+    image = "sha256:" + "c" * 64
+    config = WorkforceConfig(sandbox_image=image, allow_git=True, allow_tests=True)
+    sandbox = SandboxWorkspace(image)
+    calls = []
+
+    def fake_run_operation(workspace, configured_image, operation, *, timeout=120, **arguments):
+        calls.append((workspace, configured_image, operation, arguments))
+        outputs = {
+            "git_head": b"a" * 40,
+            "git_branch_current": b"workforce/123e4567-e89b-42d3-a456-426614174000",
+            "git_status": b"## workforce/123e4567-e89b-42d3-a456-426614174000",
+            "git_diff": b"diff --git a/file b/file\n",
+            "pytest": b"1 passed",
+        }
+        return SandboxResult(operation, outputs.get(operation, b""), b"", 0, False, False,
+                             False, "mock-container")
+
+    monkeypatch.setattr("workforce.sandbox_workspace.run_operation", fake_run_operation)
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: pytest.fail("host subprocess used"))
+    tools = WorkspaceTools(root, config, sandbox=sandbox)
+
+    assert tools.dispatch("run_tests", {}).ok
+    assert tools.dispatch("git_status", {}).ok
+    assert tools.dispatch("git_diff", {}).ok
+    assert tools.dispatch("git_stage", {}).ok
+    assert tools.dispatch("git_commit", {"message": "reviewed change"}).ok
+    assert [call[2] for call in calls] == [
+        "pytest", "git_status", "git_head", "git_diff", "git_stage",
+        "git_branch_current", "git_stage", "git_commit",
+    ]
+    assert all(call[0] == root and call[1] == image for call in calls)
+    assert calls[0][3] == {"target": "."}
+    assert calls[3][3] == {"base": "a" * 40}
+
+
+def test_git_commit_refuses_non_workforce_branch(tmp_path, monkeypatch):
+    root = tmp_path / "task"
+    root.mkdir(mode=0o700)
+    root.chmod(0o700)
+    image = "sha256:" + "d" * 64
+    config = WorkforceConfig(sandbox_image=image, allow_git=True)
+    sandbox = SandboxWorkspace(image)
+    calls = []
+
+    def fake_run_operation(workspace, configured_image, operation, *, timeout=120, **arguments):
+        calls.append(operation)
+        return SandboxResult(operation, b"main\n", b"", 0, False, False, False, "mock-container")
+
+    monkeypatch.setattr("workforce.sandbox_workspace.run_operation", fake_run_operation)
+    tools = WorkspaceTools(root, config, sandbox=sandbox)
+    result = tools.dispatch("git_commit", {"message": "must not commit"})
+    assert not result.ok
+    assert "workforce" in result.output
+    assert calls == ["git_branch_current"]

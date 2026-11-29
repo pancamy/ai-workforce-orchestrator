@@ -11,6 +11,8 @@ from workforce.config import WorkforceConfig
 from workforce.database import Database
 from workforce.schemas import ApprovalRequest, Task, TaskStatus, WorkflowStatus
 
+TEST_IMAGE = "sha256:" + "b" * 64
+
 
 class ReadyModel:
     def available(self):
@@ -26,9 +28,11 @@ def setup_cli(tmp_path, monkeypatch):
     repo.mkdir()
     subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
     state = tmp_path / "state"
-    config = WorkforceConfig(project_path=repo, state_dir=state)
+    config = WorkforceConfig(project_path=repo, state_dir=state, sandbox_image=TEST_IMAGE)
     db_path = state / "workforce.sqlite3"
     monkeypatch.setattr(cli, "services", lambda: (config, Database(db_path), ReadyModel()))
+    monkeypatch.setattr(cli, "sandbox_runtime_status",
+                        lambda image: (bool(image), "mock sandbox ready" if image else "sandbox_image is required"))
     return CliRunner(), config, db_path
 
 
@@ -117,21 +121,25 @@ def test_reject_pending_approval_is_persistent_and_not_repeatable(setup_cli):
     assert runner.invoke(cli.app, ["reject", task.id]).exit_code != 0
 
 
-def test_real_run_fails_closed_at_isolation_gate_and_persists(setup_cli):
+def test_real_run_requires_sandbox_image_before_starting(setup_cli):
     runner, config, path = setup_cli
+    config.sandbox_image = None
     result = runner.invoke(cli.app, ["run", "Do not execute repository code"])
     assert result.exit_code != 0
     db = Database(path)
-    run = db.latest_run()
-    assert run.status == WorkflowStatus.FAILED
-    assert "validated isolation backend" in run.error
-    assert run.finished_at is not None
+    assert db.latest_run() is None
     assert db.active_run() is None
     assert not db.list_tasks()
     assert not (config.state_dir / "worktrees").exists()
-    assert "workflow_error" in runner.invoke(cli.app, ["report"]).output
-    status = runner.invoke(cli.app, ["status"])
-    assert status.exit_code == 0 and run.id in status.output and "failed" in status.output
+    assert "sandbox_image" in result.output
+
+
+def test_start_requires_digest_pinned_sandbox_image(setup_cli):
+    runner, config, _ = setup_cli
+    config.sandbox_image = None
+    result = runner.invoke(cli.app, ["start"])
+    assert result.exit_code == 1
+    assert "sandbox_image" in result.output
 
 
 def test_status_counts_accepted_and_approval_tasks_as_pending(setup_cli):

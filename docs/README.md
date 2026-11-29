@@ -4,6 +4,8 @@ Project documentation is grouped by its purpose:
 
 ## Guides
 
+- [Panduan penggunaan (Bahasa Indonesia)](guides/PANDUAN_PENGGUNAAN.md)
+- [Sandbox eksperimental](guides/SANDBOX_EKSPERIMENTAL.md)
 - [Installation and local model setup](guides/INSTALLATION.md)
 - [First-time operations](guides/OPERATIONS.md)
 - [CLI guide](guides/CLI_GUIDE.md)

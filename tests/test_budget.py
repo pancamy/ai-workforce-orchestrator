@@ -7,13 +7,17 @@ from unittest.mock import Mock
 import pytest
 from pydantic import ValidationError
 
+from workforce.agent import EmployeeAgent
 from workforce.config import WorkforceConfig
 from workforce.connector import ProjectConnector
 from workforce.database import Database
 from workforce.director import Director
+from workforce.employees import EMPLOYEES
 from workforce.graph import WorkforceGraph
 from workforce.hardware import HardwareInfo, recommend_resources
 from workforce.llm import BudgetedModelProvider, BudgetExceededError, OllamaProvider, WorkflowBudget
+from workforce.sandbox_workspace import SandboxResult
+from workforce.schemas import Task, ToolResult
 
 
 @pytest.fixture
@@ -158,11 +162,40 @@ def test_concurrent_reservations_cannot_overspend(provider):
     assert run.budget.snapshot().requested_tokens == 5 * 266
 
 
-def test_shared_wrapper_covers_planning_execution_and_review(provider, tmp_path, monkeypatch):
-    from workforce import isolation
+def test_unlimited_agent_can_complete_after_more_than_24_steps():
+    model = Mock(spec=["complete"])
+    model.complete.side_effect = [json.dumps({"tool": "list_files", "arguments": {"path": f"dir-{i}"}})
+                                  for i in range(30)] + [
+        json.dumps({"tool": "done", "summary": "Completed after inspection"})]
+    tools = Mock()
+    tools.dispatch.return_value = ToolResult(ok=True, output="evidence")
+    result = EmployeeAgent(EMPLOYEES["software_architect"], model, tools, 0).execute(
+        Task(title="Inspect", description="Inspect the workspace"))
+    assert result.status == "completed"
+    assert model.complete.call_count == 31
+    assert len(result.actions) == 30
+    assert "Step 31." in model.complete.call_args.args[1]
 
-    # This integration test uses a trusted throwaway repository, not a sandbox.
-    monkeypatch.setattr(isolation, "require_isolated_execution", lambda: None)
+
+def test_unlimited_agent_remains_subject_to_workflow_budget(provider):
+    model, client = provider
+    model.limits.ollama_max_input_bytes = 24000
+    client.chat.side_effect = [
+        SimpleNamespace(message=SimpleNamespace(content=json.dumps({
+            "tool": "list_files", "arguments": {"path": f"dir-{i}"}})))
+        for i in range(3)
+    ]
+    run = BudgetedModelProvider(model, WorkflowBudget(3, 3 * 266))
+    tools = Mock()
+    tools.dispatch.return_value = ToolResult(ok=True, output="evidence")
+    with pytest.raises(BudgetExceededError, match="call budget"):
+        EmployeeAgent(EMPLOYEES["software_architect"], run, tools, 0).execute(
+            Task(title="Inspect", description="Inspect the workspace"))
+    assert client.chat.call_count == 3
+    assert tools.dispatch.call_count == 3
+
+
+def test_shared_wrapper_covers_planning_execution_and_review(provider, tmp_path, monkeypatch):
     model, client = provider
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -184,8 +217,36 @@ def test_shared_wrapper_covers_planning_execution_and_review(provider, tmp_path,
     model.limits.ollama_max_input_bytes = 24000
     model.limits.ollama_max_output_bytes = 65536
     config = WorkforceConfig(project_path=repo, state_dir=tmp_path / "state", allow_git=True,
+                             sandbox_image="sha256:" + "a" * 64,
                              allow_write=True, workflow_max_model_calls=3,
                              workflow_max_requested_tokens=3 * 266)
+    state = {"branch": "main", "dirty": False}
+
+    def fake_run_operation(workspace, image, operation, *, timeout=120, **arguments):
+        assert image == config.sandbox_image
+        if operation == "git_branch":
+            state["branch"] = arguments["branch"]
+        if operation == "git_stage":
+            state["dirty"] = True
+        if operation == "git_commit":
+            state["dirty"] = False
+        if operation == "git_init":
+            state.update(branch="main", dirty=False)
+        if operation == "git_checkout":
+            state["branch"] = arguments["branch"]
+        outputs = {
+            "git_head": b"a" * 40,
+            "git_branch_current": state["branch"].encode(),
+            "git_status": (f"## {state['branch']}" + ("\nM note.txt" if state["dirty"] else "")).encode(),
+            "git_diff": b"diff --git a/note.txt b/note.txt\n+ok\n",
+            "pytest": b"1 passed",
+        }
+        return SandboxResult(operation, outputs.get(operation, b""), b"", 0, False, False,
+                             False, "mock-container")
+
+    monkeypatch.setattr("workforce.sandbox_workspace.run_operation", fake_run_operation)
+    monkeypatch.setattr("workforce.sandbox_workspace.SandboxWorkspace.verify_runtime",
+                        lambda self: {"git": "git version test", "python": "python3", "pytest": "available"})
     shared = model.for_run(config)
     database = Database(config.state_dir / "workforce.sqlite3")
     graph = WorkforceGraph(Director(shared), shared, ProjectConnector(config), database,
