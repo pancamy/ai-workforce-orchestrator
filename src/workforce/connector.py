@@ -1,0 +1,25 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from workforce.config import WorkforceConfig
+from workforce.tools import WorkspaceTools
+
+
+class ProjectConnector:
+    """Explicit repository connector; never discovers a target repository implicitly."""
+
+    def __init__(self, config: WorkforceConfig, worktree_root: Path | None = None):
+        if config.project_path is None:
+            raise ValueError("Set project_path explicitly before connecting a repository")
+        self.config = config
+        self.repository = config.project_path.expanduser().resolve(strict=True)
+        self.worktree_root = (worktree_root or config.state_dir / "worktrees").expanduser().resolve()
+        if not self.repository.is_dir() or not (self.repository / ".git").exists():
+            raise ValueError("Configured project_path must be a Git repository")
+
+    def tools_for(self, authorized_worktree: Path) -> WorkspaceTools:
+        root = authorized_worktree.resolve(strict=True)
+        if root == self.repository or self.worktree_root not in root.parents:
+            raise PermissionError("Agents may access only task worktrees inside the configured worktree root")
+        return WorkspaceTools(root, self.config)

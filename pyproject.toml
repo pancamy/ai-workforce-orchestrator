@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "local-ai-workforce"
+version = "0.1.0"
+description = "Local-first autonomous software engineering workforce powered by Ollama and LangGraph"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "langgraph>=0.2,<1.1",
+  "ollama>=0.4,<1",
+  "pydantic>=2.8,<3",
+  "pydantic-settings>=2.4,<3",
+  "typer>=0.12,<1",
+  "rich>=13.8,<15",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.3,<9", "pytest-cov>=5,<7", "ruff>=0.8,<1"]
+
+[project.scripts]
+workforce = "workforce.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/workforce"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

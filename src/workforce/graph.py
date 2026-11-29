@@ -1,0 +1,242 @@
+from __future__ import annotations
+
+import subprocess
+from typing import TypedDict
+
+from langgraph.graph import END, START, StateGraph
+
+from workforce.agent import EmployeeAgent
+from workforce.connector import ProjectConnector
+from workforce.database import Database
+from workforce.director import Director
+from workforce.employees import EMPLOYEES
+from workforce.git_worktree import GitWorktrees
+from workforce.llm import ModelProvider, parse_json_response
+from workforce.schemas import ApprovalRequest, Message, Task, TaskStatus, utc_now
+
+
+class WorkflowState(TypedDict, total=False):
+    objective: str
+    tasks: list[Task]
+    results: list[dict]
+    report: str
+
+
+class WorkforceGraph:
+    def __init__(self, director: Director, model: ModelProvider, connector: ProjectConnector,
+                 database: Database, worktree_root, max_steps: int, max_revisions: int):
+        self.director = director
+        self.model = model
+        self.connector = connector
+        self.database = database
+        self.worktree_root = worktree_root
+        self.max_steps = max_steps
+        self.max_revisions = max_revisions
+        graph = StateGraph(WorkflowState)
+        graph.add_node("plan", self._plan)
+        graph.add_node("execute", self._execute)
+        graph.add_node("review", self._review)
+        graph.add_node("qa", self._qa)
+        graph.add_node("report", self._report)
+        graph.add_edge(START, "plan")
+        graph.add_edge("plan", "execute")
+        graph.add_edge("execute", "review")
+        graph.add_edge("review", "qa")
+        graph.add_edge("qa", "report")
+        graph.add_edge("report", END)
+        self.compiled = graph.compile()
+
+    def invoke(self, objective: str) -> dict:
+        return self.compiled.invoke({"objective": objective, "results": []})
+
+    def _plan(self, state: WorkflowState) -> dict:
+        tasks = self.director.plan(state["objective"])
+        for task in tasks:
+            self.database.save_task(task)
+        self.database.event("plan_created", {"task_ids": [task.id for task in tasks]})
+        return {"tasks": tasks}
+
+    def _execute(self, state: WorkflowState) -> dict:
+        results: list[dict] = []
+        if not self.connector.config.allow_git:
+            for task in state["tasks"]:
+                task.status = TaskStatus.FAILED
+                task.error = "Git isolation is required; set allow_git=true after review"
+                task.updated_at = utc_now()
+                self.database.save_task(task)
+                results.append({"task_id": task.id, "status": "blocked", "summary": task.error})
+            return {"results": results}
+
+        worktrees = GitWorktrees(self.connector.repository, self.worktree_root)
+        previous_branch = "HEAD"
+        for task in state["tasks"]:
+            dependencies = [self.database.get_task(dep) for dep in task.dependencies]
+            incomplete = [dep_id for dep_id, dep in zip(task.dependencies, dependencies)
+                          if dep is None or dep.status != TaskStatus.COMPLETED]
+            if incomplete:
+                task.status = TaskStatus.FAILED
+                task.error = f"Dependencies incomplete: {incomplete}"
+                task.updated_at = utc_now()
+                self.database.save_task(task)
+                results.append({"task_id": task.id, "status": "failed", "summary": task.error})
+                continue
+
+            try:
+                base_commit = subprocess.run(
+                    ["git", "-C", str(self.connector.repository), "rev-parse", "--verify",
+                     f"{previous_branch}^{{commit}}"], capture_output=True, text=True,
+                    timeout=15, check=True).stdout.strip()
+                worktree, branch = worktrees.create(task.id, previous_branch)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                task.status = TaskStatus.FAILED
+                task.error = f"Could not create isolated worktree: {exc}"
+                task.updated_at = utc_now()
+                self.database.save_task(task)
+                results.append({"task_id": task.id, "status": "failed", "summary": task.error})
+                continue
+
+            task.branch = branch
+            task.status = TaskStatus.ACCEPTED
+            self.database.save_task(task)
+            tools = self.connector.tools_for(worktree)
+            self.database.add_message(Message(task_id=task.id, sender="director", recipient=task.role,
+                                              kind="assignment", content=task.description,
+                                              payload={"branch": branch, "dependencies": task.dependencies}))
+            self.database.event("task_accepted", {"employee": task.role, "branch": branch}, task.id)
+            agent = EmployeeAgent(EMPLOYEES[task.role], self.model, tools, self.max_steps, self.database)
+            task.status = TaskStatus.RUNNING
+            self.database.save_task(task)
+            feedback = ""
+            final_result: dict = {"task_id": task.id, "status": "failed", "summary": "No execution result"}
+            review_ok = False
+            commit_ok = False
+
+            for attempt in range(self.max_revisions + 1):
+                try:
+                    execution = agent.execute(task, feedback)
+                except Exception as exc:  # noqa: BLE001 - record arbitrary provider/tool failures
+                    final_result = {"task_id": task.id, "status": "failed",
+                                    "summary": f"Employee execution failed: {type(exc).__name__}: {exc}"}
+                    break
+                self.database.add_message(Message(task_id=task.id, sender=task.role, recipient="director",
+                                                  kind="result", content=execution.summary,
+                                                  payload={"status": execution.status,
+                                                           "files_changed": execution.files_changed}))
+                if execution.status != "completed":
+                    final_result = execution.model_dump(mode="json")
+                    break
+
+                stage = tools.dispatch("git_stage", {})
+                if stage.ok:
+                    diff_process = subprocess.run(["git", "diff", base_commit, "--"], cwd=worktree,
+                                                  capture_output=True, text=True, timeout=30, check=False)
+                    diff_output = diff_process.stdout + diff_process.stderr
+                    diff_ok = diff_process.returncode == 0
+                else:
+                    diff_output, diff_ok = stage.output, False
+                self.database.add_message(Message(task_id=task.id, sender="director", recipient="code_reviewer",
+                                                  kind="review_request", content="Review implementation and evidence",
+                                                  payload={"diff": diff_output[:10000], "actions": execution.actions}))
+                review_ok = False
+                review_text = ""
+                action_evidence = any(action.get("ok") for action in execution.actions)
+                analysis_roles = {"software_architect", "qa_engineer", "code_reviewer",
+                                  "security_reviewer", "model_evaluator", "quant_researcher"}
+                has_change = bool(diff_output.strip())
+                try:
+                    review = parse_json_response(self.model.complete(
+                        EMPLOYEES["code_reviewer"].instructions,
+                        f"Review the change diff and execution evidence for correctness, regression risk, and tests. "
+                        f"Return {{\"approved\":bool,\"findings\":str}}. Do not approve empty/unavailable diffs "
+                        f"unless the task is analysis-only. Task: {task.description}\nDiff:\n{diff_output[:10000]}\n"
+                        f"Tool evidence: {execution.actions}\nAgent summary: {execution.summary}"))
+                    review_ok = (review.get("approved") is True and diff_ok and action_evidence
+                                 and (has_change or task.role in analysis_roles))
+                    review_text = str(review.get("findings", ""))
+                    if not action_evidence:
+                        review_text += " No successful tool evidence was produced."
+                    elif not has_change and task.role not in analysis_roles:
+                        review_text += " Implementation role produced no code diff."
+                except Exception as exc:  # noqa: BLE001 - review must fail closed on provider errors
+                    review_text = f"Review failed closed: {exc}"
+                self.database.add_message(Message(task_id=task.id, sender="code_reviewer", recipient="director",
+                                                  kind="review_result", content=review_text,
+                                                  payload={"approved": review_ok}))
+                self.database.event("review", {"approved": review_ok, "findings": review_text}, task.id)
+
+                commit_ok = review_ok
+                if review_ok:
+                    changed = subprocess.run(["git", "status", "--porcelain"], cwd=worktree,
+                                             capture_output=True, text=True, timeout=15, check=True).stdout.strip()
+                    if changed:
+                        committed = tools.dispatch("git_commit", {"message": f"Workforce: {task.title[:60]}"})
+                        commit_ok = committed.ok
+                        if not commit_ok:
+                            review_text += f" Commit failed: {committed.output}"
+
+                self.database.add_message(Message(task_id=task.id, sender="director", recipient="qa_engineer",
+                                                  kind="qa_request", content="Run the authorized test suite"))
+                qa = tools.dispatch("run_tests", {})
+                self.database.add_message(Message(task_id=task.id, sender="qa_engineer", recipient="director",
+                                                  kind="qa_result", content=qa.output[:4000],
+                                                  payload={"ok": qa.ok, "metadata": qa.metadata}))
+                self.database.event("qa_result", {"ok": qa.ok, "output": qa.output[-4000:]}, task.id)
+
+                if review_ok and qa.ok and commit_ok:
+                    task.status = TaskStatus.COMPLETED
+                    task.result = execution.summary
+                    task.updated_at = utc_now()
+                    self.database.save_task(task)
+                    self.database.event("task_completed", {"branch": branch,
+                                                            "qa": qa.output[-1000:]}, task.id)
+                    final_result = {"task_id": task.id, "employee": task.role, "status": "completed",
+                                    "summary": execution.summary, "review": review_text,
+                                    "tests": qa.output[-2000:], "branch": branch}
+                    previous_branch = branch
+                    break
+
+                feedback = (f"Revision {attempt + 1} required. Reviewer approved={review_ok}; "
+                            f"findings={review_text}; QA ok={qa.ok}; QA output={qa.output[-2000:]}. "
+                            "Fix the reported issue using allowed tools, then summarize evidence.")
+                self.database.add_message(Message(task_id=task.id, sender="director", recipient=task.role,
+                                                  kind="revision_request", content=feedback,
+                                                  payload={"attempt": attempt + 1,
+                                                           "max_revisions": self.max_revisions}))
+                task.revision_count = attempt + 1
+                task.updated_at = utc_now()
+                self.database.save_task(task)
+                final_result = {"task_id": task.id, "status": "revision_requested", "summary": feedback}
+
+            if task.status != TaskStatus.COMPLETED:
+                if (not self.connector.config.allow_tests and review_ok and commit_ok
+                    and final_result.get("status") == "revision_requested"):
+                    task.status = TaskStatus.APPROVAL
+                    task.error = "QA test execution is disabled; human verification required"
+                    self.database.save_approval(ApprovalRequest(task_id=task.id, action="manual_qa_verification",
+                        details={"branch": branch, "reason": task.error}))
+                else:
+                    task.status = TaskStatus.FAILED
+                    task.error = final_result.get("summary", "Review or QA did not pass within revision budget")
+                task.updated_at = utc_now()
+                self.database.save_task(task)
+                self.database.event("task_not_completed", {"status": str(task.status), "error": task.error}, task.id)
+                final_result["status"] = str(task.status)
+                final_result["summary"] = task.error
+            results.append(final_result)
+        return {"results": results}
+
+    def _review(self, state: WorkflowState) -> dict:
+        self.database.event("review_stage_complete", {"reviewed_tasks": len(state["tasks"])})
+        return {}
+
+    def _qa(self, state: WorkflowState) -> dict:
+        self.database.event("qa_stage_complete", {"task_statuses": [str(task.status) for task in state["tasks"]]})
+        return {}
+
+    @staticmethod
+    def _report(state: WorkflowState) -> dict:
+        completed = sum(1 for task in state["tasks"] if task.status == TaskStatus.COMPLETED)
+        report = f"Objective: {state['objective']}\nTasks: {len(state['tasks'])}; verified completed: {completed}\n"
+        report += "\n".join(f"- {task.title} [{task.status}]: {task.result or task.error or 'No result'}"
+                             for task in state["tasks"])
+        return {"report": report}
