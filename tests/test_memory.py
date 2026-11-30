@@ -51,6 +51,19 @@ def test_scoped_memories_persist_and_sql_input_cannot_escape_scope(tmp_path):
         db.add_memory("qa_engineer", "  ")
 
 
+def test_memory_scope_filter_is_optional_without_nullable_sql_parameter(tmp_path):
+    db = Database(tmp_path / "state.sqlite")
+    db.add_memory("qa_engineer", "private note")
+    db.add_memory("python_developer", "shared note", shared=True)
+
+    assert [entry["content"] for entry in db.memories("qa_engineer")] == [
+        "private note", "shared note",
+    ]
+    assert [entry["content"] for entry in db.memories("qa_engineer", scope="individual")] == [
+        "private note",
+    ]
+
+
 def test_memory_and_message_queries_are_bounded_and_newest_first_selection(tmp_path):
     db = Database(tmp_path / "state.sqlite")
     task = Task(title="Task", description="Description")

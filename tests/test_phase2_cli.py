@@ -31,7 +31,8 @@ def setup_cli(tmp_path, monkeypatch):
     repo.mkdir()
     subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
     state = tmp_path / "state"
-    config = WorkforceConfig(project_path=repo, state_dir=state, sandbox_image=TEST_IMAGE)
+    config = WorkforceConfig(project_path=repo, state_dir=state, sandbox_image=TEST_IMAGE,
+                             allow_write=True, allow_git=True, allow_tests=True)
     db_path = state / "workforce.sqlite3"
     monkeypatch.setattr(cli, "services", lambda: (config, Database(db_path), ReadyModel()))
     monkeypatch.setattr(cli, "sandbox_runtime_status",
@@ -124,10 +125,10 @@ def test_reject_pending_approval_is_persistent_and_not_repeatable(setup_cli):
     assert runner.invoke(cli.app, ["reject", task.id]).exit_code != 0
 
 
-def test_real_run_requires_sandbox_image_before_starting(setup_cli):
+def test_explicit_sandbox_run_requires_sandbox_image_before_starting(setup_cli):
     runner, config, path = setup_cli
     config.sandbox_image = None
-    result = runner.invoke(cli.app, ["run", "Do not execute repository code"])
+    result = runner.invoke(cli.app, ["run", "Implement a change", "--sandbox"])
     assert result.exit_code != 0
     db = Database(path)
     assert db.latest_run() is None
@@ -137,12 +138,12 @@ def test_real_run_requires_sandbox_image_before_starting(setup_cli):
     assert "sandbox_image" in result.output
 
 
-def test_start_requires_digest_pinned_sandbox_image(setup_cli):
+def test_readiness_allows_missing_optional_sandbox_image(setup_cli):
     runner, config, _ = setup_cli
     config.sandbox_image = None
     result = runner.invoke(cli.app, ["start"])
-    assert result.exit_code == 1
-    assert "sandbox_image" in result.output
+    assert result.exit_code == 0, result.output
+    assert "optional unless you run with --sandbox" in result.output.lower()
 
 
 def test_status_counts_accepted_and_approval_tasks_as_pending(setup_cli):
@@ -366,6 +367,9 @@ def test_publish_branch_flag_is_explicit_and_forwarded_to_graph(setup_cli, monke
 
 def test_direct_worktree_requires_existing_permissions_and_is_forwarded(setup_cli, monkeypatch):
     runner, config, path = setup_cli
+    config.allow_write = False
+    config.allow_git = False
+    config.allow_tests = False
     blocked = runner.invoke(cli.app, ["run", "objective", "--direct-worktree"])
     assert blocked.exit_code == 1
     assert "allow_write, allow_git, allow_tests" in " ".join(blocked.output.split())
@@ -388,7 +392,7 @@ def test_direct_worktree_requires_existing_permissions_and_is_forwarded(setup_cl
     monkeypatch.setattr(cli, "WorkforceGraph", Graph)
     result = runner.invoke(cli.app, ["run", "objective", "--direct-worktree"])
     assert result.exit_code == 0, result.output
-    assert "DIRECT HOST MODE" in result.output
+    assert "ACTIVE CHECKOUT HOST MODE" in result.output
     assert observed[-1].direct_worktree is True
 
     incompatible = runner.invoke(
@@ -400,7 +404,7 @@ def test_direct_worktree_requires_existing_permissions_and_is_forwarded(setup_cl
 
     invalid_test_scope = runner.invoke(
         cli.app,
-        ["run", "objective", "--direct-test-target", "tests/test_one.py"],
+        ["run", "objective", "--sandbox", "--direct-test-target", "tests/test_one.py"],
     )
     assert invalid_test_scope.exit_code == 2
     assert "requires --direct-worktree or --direct-checkout" in invalid_test_scope.output
@@ -427,7 +431,55 @@ def test_direct_checkout_flag_is_forwarded_to_graph(setup_cli, monkeypatch):
     result = runner.invoke(cli.app, ["run", "objective", "--direct-checkout"])
 
     assert result.exit_code == 0, result.output
-    assert "DIRECT HOST MODE" in result.output
+    assert "ACTIVE CHECKOUT HOST MODE" in result.output
+    assert observed[-1].direct_checkout is True
+    assert observed[-1].direct_worktree is False
+
+
+def test_default_run_uses_active_checkout_without_creating_branch_or_worktree(setup_cli, monkeypatch):
+    runner, config, _ = setup_cli
+    config.sandbox_image = None
+    observed = []
+
+    class Graph:
+        def __init__(self, *args):
+            observed.append(self)
+
+        def invoke(self, objective):
+            return {"results": [{"status": "completed"}], "report": "verified"}
+
+    monkeypatch.setattr(cli, "WorkforceGraph", Graph)
+    result = runner.invoke(cli.app, ["run", "Implement a small change"])
+
+    assert result.exit_code == 0, result.output
+    assert "ACTIVE CHECKOUT HOST MODE" in result.output
+    assert observed[-1].direct_checkout is True
+    assert observed[-1].direct_worktree is False
+    assert observed[-1].publish_to_source is False
+
+
+def test_analysis_only_default_run_needs_no_write_git_or_test_permissions(setup_cli, monkeypatch):
+    runner, config, _ = setup_cli
+    config.sandbox_image = None
+    config.allow_write = False
+    config.allow_git = False
+    config.allow_tests = False
+    observed = []
+
+    class Graph:
+        def __init__(self, *args):
+            observed.append(self)
+
+        def invoke(self, objective):
+            return {"results": [{"status": "completed"}], "report": "read-only findings"}
+
+    monkeypatch.setattr(cli, "WorkforceGraph", Graph)
+    result = runner.invoke(cli.app, [
+        "run", "Pelajari repository dan diskusi dulu saja, jangan lakukan perubahan apapun",
+    ])
+
+    assert result.exit_code == 0, result.output
+    assert "READ-ONLY HOST INSPECTION" in result.output
     assert observed[-1].direct_checkout is True
     assert observed[-1].direct_worktree is False
 
@@ -632,15 +684,29 @@ def test_latest_checkpoint_is_loaded_even_when_auto_training_is_disabled(setup_c
     assert "Historical docs example passed review." in observed[-1].resume_context
 
 
-def test_checkpoint_resume_requires_direct_checkout(setup_cli):
+def test_checkpoint_resume_works_with_active_checkout_default(setup_cli, monkeypatch):
     runner, config, db_path = setup_cli
     checkpoint_id = RepositoryCheckpoints(config.project_path, Database(db_path)).create({
         "status": "completed", "branch": "main", "head": "b" * 40,
         "objective": "prior", "continuation_context": "prior context", "tasks": [],
     })
+    observed = []
+
+    class Graph:
+        def __init__(self, *args):
+            self.direct_checkout = False
+            self.resume_context = None
+            self.resume_checkpoint = None
+            observed.append(self)
+
+        def invoke(self, objective):
+            return {"results": [{"status": "completed"}], "report": "resumed"}
+
+    monkeypatch.setattr(cli, "WorkforceGraph", Graph)
     result = runner.invoke(cli.app, ["run", "continue", "--resume-checkpoint", checkpoint_id])
-    assert result.exit_code == 2
-    assert "requires --direct-checkout" in result.output
+    assert result.exit_code == 0, result.output
+    assert observed[-1].direct_checkout is True
+    assert observed[-1].resume_checkpoint["checkpoint_id"] == checkpoint_id
 
 
 def test_missing_graph_results_must_not_claim_completion(setup_cli, monkeypatch):

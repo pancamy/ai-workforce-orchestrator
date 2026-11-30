@@ -14,6 +14,8 @@ from workforce.database import Database
 from workforce.director import Director
 from workforce.graph import WorkforceGraph
 from workforce.sandbox_workspace import SandboxResult, SandboxWorkspaceError
+from workforce.schemas import Message, Task
+from workforce.tools import WorkspaceTools
 
 TEST_IMAGE = "sha256:" + "a" * 64
 
@@ -338,6 +340,68 @@ def test_direct_checkout_mode_runs_in_configured_repository_and_branches_in_plac
     assert "Repository checkpoint: " + checkpoint_id in outcome["report"]
 
 
+def test_analysis_only_run_stays_on_active_branch_and_never_writes_or_runs_qa(tmp_path, monkeypatch):
+    from workforce.direct_executor import DirectHostExecutor
+
+    monkeypatch.setattr(DirectHostExecutor, "_project_python", lambda self: sys.executable)
+    repo = tmp_path / "read-only-analysis"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "config", "user.name", "Workforce Test")
+    git(repo, "config", "user.email", "test@example.invalid")
+    (repo / "model.py").write_text("ACTIVE = False\n", encoding="utf-8")
+    git(repo, "add", "model.py")
+    git(repo, "commit", "-q", "-m", "initial")
+    head_before = git(repo, "rev-parse", "HEAD")
+    status_before = git(repo, "status", "--porcelain")
+    state_dir = tmp_path / "state"
+    config = WorkforceConfig(
+        project_path=repo, state_dir=state_dir, sandbox_image=None,
+        allow_read=True, allow_write=False, allow_git=False, allow_tests=False,
+    )
+    database = Database(state_dir / "state.sqlite")
+
+    class ReadOnlyModel:
+        def __init__(self):
+            self.calls = 0
+            self.prompts = []
+
+        def complete(self, system, prompt):
+            self.calls += 1
+            self.prompts.append((system, prompt))
+            if self.calls == 1:
+                return json.dumps({"tasks": [{
+                    "title": "Attempt an edit", "description": "Write to model.py",
+                    "role": "python_developer", "depends_on": [],
+                }]})
+            if self.calls == 2:
+                return json.dumps({"tool": "list_files", "arguments": {"path": "."}})
+            if self.calls == 3:
+                return json.dumps({"tool": "done", "arguments": {},
+                                   "summary": "Inspected the repository; no changes made."})
+            return json.dumps({"approved": True, "findings": "Read-only analysis evidence is adequate."})
+
+    model = ReadOnlyModel()
+    graph = WorkforceGraph(Director(model), model, ProjectConnector(config), database,
+                           state_dir / "worktrees", max_steps=3, max_revisions=0)
+    graph.direct_checkout = True
+
+    result = graph.invoke("Study this repository; do not make any changes")
+
+    assert result["results"][0]["status"] == "completed", result
+    assert graph.read_only_mode is True
+    assert git(repo, "rev-parse", "HEAD") == head_before
+    assert git(repo, "status", "--porcelain") == status_before
+    assert git(repo, "branch", "--show-current") == "main"
+    assert not any(event["kind"] == "qa_result" and json.loads(event["details"]).get("ok") is False
+                   for event in database.recent_events(100))
+    actions = [json.loads(event["details"]) for event in database.recent_events(100)
+               if event["kind"] == "tool_action"]
+    assert not any(action["tool"] in {"write_file", "git_stage", "git_commit", "run_tests", "run_command"}
+                   for action in actions)
+    assert "READ-ONLY ANALYSIS" in database.list_tasks()[0].description
+
+
 def test_untrusted_review_string_never_approves_and_no_manual_qa_shortcut(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -405,6 +469,53 @@ def test_employee_exception_persists_failed_status(tmp_path):
     assert "inference unavailable" in checkpoint["continuation_context"]
 
 
+def test_specialist_consultation_is_recorded_and_bounded_per_task(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    git(repo, "config", "user.name", "Workforce Test")
+    git(repo, "config", "user.email", "test@example.invalid")
+    (repo / "initial.txt").write_text("initial")
+    git(repo, "add", "initial.txt")
+    git(repo, "commit", "-m", "initial")
+    state = tmp_path / "state"
+    config = WorkforceConfig(project_path=repo, state_dir=state, sandbox_image=TEST_IMAGE)
+    database = Database(state / "state.sqlite")
+
+    class ConsultantModel:
+        calls = 0
+
+        def complete(self, system, prompt):
+            self.calls += 1
+            assert "read-only consultation" in system.lower()
+            return json.dumps({"tool": "done", "arguments": {},
+                               "summary": "The registry requires held-out evidence before promotion."})
+
+    model = ConsultantModel()
+    graph = WorkforceGraph(Director(model), model, ProjectConnector(config), database,
+                           state / "worktrees", max_steps=2, max_revisions=0)
+    graph.max_consultations_per_task = 1
+    task = Task(title="Investigate activation", description="Review model promotion evidence",
+                role="ml_engineer")
+    database.save_task(task)
+    database.add_message(Message(task_id=task.id, sender="ml_engineer", recipient="model_evaluator",
+                                 kind="consultation_request", content="What must pass?"))
+    specialist_tools = WorkspaceTools(repo, config)
+    consult = graph._consultation_handler(task, specialist_tools, str(repo.resolve()))
+
+    answer = consult("model_evaluator", "What must pass?", 1, "activation returned inactive")
+    capped = consult("model_evaluator", "Any more?", 2, "")
+
+    messages = database.messages(task.id)
+    assert "held-out evidence" in answer
+    assert "Consultation limit reached" in capped
+    assert model.calls == 1
+    assert messages[-1].kind == "consultation_response"
+    assert messages[-1].recipient == "ml_engineer"
+    assert graph._consultation_log[0]["specialist"] == "model_evaluator"
+    assert any(event["kind"] == "consultation_limit_reached" for event in database.recent_events())
+
+
 def test_planner_receives_new_objective_without_checkpoint_task_text(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -423,9 +534,11 @@ def test_planner_receives_new_objective_without_checkpoint_task_text(tmp_path):
 
         def __init__(self):
             self.received = None
+            self.received_read_only = None
 
-        def plan(self, objective, *, single_task=False):
+        def plan(self, objective, *, single_task=False, read_only=False):
             self.received = objective
+            self.received_read_only = read_only
             from workforce.schemas import Task
             return [Task(title="Study project", description=objective, role="software_architect")]
 
@@ -438,6 +551,7 @@ def test_planner_receives_new_objective_without_checkpoint_task_text(tmp_path):
     graph._plan({"objective": current_objective})
 
     assert planner.received == current_objective
+    assert planner.received_read_only is False
     assert "testing.md" not in planner.received
 
 

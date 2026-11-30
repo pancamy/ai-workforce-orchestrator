@@ -382,14 +382,17 @@ class Database:
         """Retrieve only this employee's individual entries and shared entries."""
         if scope not in (None, "individual", "shared"):
             raise ValueError("Invalid memory scope")
+        query = """SELECT id, employee, scope, substr(content, 1, 2000) AS content,
+                          task_id, created_at FROM knowledge
+                   WHERE ((scope=? AND employee=?) OR scope=?)"""
+        parameters: tuple[Any, ...] = ("individual", employee, "shared")
+        if scope is not None:
+            query += " AND scope=?"
+            parameters += (scope,)
+        query += " ORDER BY id DESC LIMIT ?"
+        parameters += (self._bounded_limit(limit),)
         with self.connect() as db:
-            rows = db.execute("""SELECT id, employee, scope, substr(content, 1, 2000) AS content,
-                                      task_id, created_at FROM knowledge
-                               WHERE ((scope=? AND employee=?) OR scope=?)
-                                 AND (? IS NULL OR scope=?)
-                               ORDER BY id DESC LIMIT ?""",
-                              ("individual", employee, "shared", scope, scope,
-                               self._bounded_limit(limit))).fetchall()
+            rows = db.execute(query, parameters).fetchall()
         return [dict(row) for row in reversed(rows)]
 
     def record_project_experience(self, *, project_root: str, task_id: str, run_id: str | None,

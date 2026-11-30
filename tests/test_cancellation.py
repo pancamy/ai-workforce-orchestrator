@@ -212,7 +212,8 @@ def test_agent_rejects_missing_or_inactive_run(tmp_path):
 
 def setup_cli(tmp_path, monkeypatch, graph_type):
     db = Database(tmp_path / "state.sqlite")
-    cfg = WorkforceConfig(state_dir=tmp_path, sandbox_image=TEST_IMAGE)
+    cfg = WorkforceConfig(state_dir=tmp_path, sandbox_image=TEST_IMAGE,
+                         allow_write=True, allow_git=True, allow_tests=True)
 
     class ReadyModel:
         def available(self):

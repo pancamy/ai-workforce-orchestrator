@@ -37,11 +37,11 @@ def test_graph_refuses_to_plan_without_validated_isolation(tmp_path):
         graph.invoke("objective")
 
 
-def test_cli_requires_digest_image_before_acquiring_or_planning_run(tmp_path, monkeypatch):
+def test_cli_sandbox_mode_requires_digest_image_before_acquiring_or_planning_run(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / ".git").mkdir()
-    config = WorkforceConfig(project_path=repo, state_dir=tmp_path / "state", allow_git=True)
+    config = WorkforceConfig(project_path=repo, state_dir=tmp_path / "state")
     db = Database(config.state_dir / "workforce.sqlite3")
 
     class Model:
@@ -55,7 +55,7 @@ def test_cli_requires_digest_image_before_acquiring_or_planning_run(tmp_path, mo
             pytest.fail("No inference should run")
 
     monkeypatch.setattr(cli, "services", lambda: (config, db, Model()))
-    result = CliRunner().invoke(cli.app, ["run", "objective"])
+    result = CliRunner().invoke(cli.app, ["run", "objective", "--sandbox"])
     assert result.exit_code != 0
     assert "sandbox_image" in result.output
     assert db.latest_run() is None

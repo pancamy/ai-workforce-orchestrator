@@ -26,7 +26,7 @@ def test_director_prompt_preserves_scope_and_explains_zero_based_dependencies():
 
     system, prompt = model.complete.call_args.args
     assert "valid JSON" in system and "do not claim work was done" in system
-    assert "at most three concise tasks" in prompt
+    assert "read-only analysis task" in prompt
     assert "0-indexed" in prompt and "only to earlier tasks" in prompt
     assert "task 0 has []" in prompt and "task 1 may have [0]" in prompt
     assert "task 2 may have [0,1]" in prompt and "independent tasks" in prompt
@@ -34,8 +34,9 @@ def test_director_prompt_preserves_scope_and_explains_zero_based_dependencies():
     assert "repeat explicit restrictions in each task description" in prompt
     assert "never add changes" in prompt and objective in prompt
     assert all(role in prompt for role in EMPLOYEES if role != "director")
+    assert len(tasks) == 1
+    assert tasks[0].role == "software_architect"
     assert tasks[0].dependencies == []
-    assert tasks[1].dependencies == [tasks[0].id]
 
 
 @pytest.mark.parametrize("items", [
@@ -54,13 +55,15 @@ def test_director_prompt_does_not_replace_plan_validation(items):
     assert director.last_plan_fallback
 
 
-def test_director_still_accepts_five_valid_tasks():
+def test_director_collapses_five_analysis_tasks_into_one_read_only_task():
     model = Mock(spec=["complete"])
     model.complete.return_value = json.dumps({"tasks": [
         {"title": str(i), "description": "Inspect only", "role": "qa_engineer", "depends_on": []}
         for i in range(5)
     ]})
-    assert len(Director(model).plan("Inspect only")) == 5
+    tasks = Director(model).plan("Inspect only")
+    assert len(tasks) == 1
+    assert tasks[0].role == "software_architect"
 
 
 def test_employee_prompt_and_real_result_lead_to_done():

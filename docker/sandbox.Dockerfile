@@ -9,9 +9,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git \
     && rm -rf /var/lib/apt/lists/* \
-    && python3 -m pip install --no-cache-dir pytest==8.3.5 \
+    && python3 -m pip install --no-cache-dir \
+        pytest==8.3.5 PyYAML==6.0.2 pydantic==2.10.6 python-dotenv==1.0.1 \
     && git --version \
-    && python3 -c "import pytest; print(pytest.__version__)"
+    && python3 -c "import dotenv, pydantic, pytest, yaml; print(pytest.__version__, yaml.__version__, pydantic.__version__)"
 
 WORKDIR /workspace
 USER 65534:65534

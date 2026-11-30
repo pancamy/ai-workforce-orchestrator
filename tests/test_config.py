@@ -12,6 +12,7 @@ def test_defaults_are_deny_by_default(tmp_path):
     assert cfg.max_agent_steps == 0
     assert cfg.allow_read is True
     assert cfg.project_learning_enabled is False
+    assert cfg.max_consultations_per_task == 3
 
 
 def test_config_round_trip(tmp_path):
@@ -40,6 +41,17 @@ def test_database_url_loads_from_environment_and_dotenv(tmp_path, monkeypatch):
     assert WorkforceConfig.load(config_path, dotenv_path=dotenv_path).database_url == database_url
     monkeypatch.setenv("WORKFORCE_DATABASE_URL", "postgresql://shell:secret@127.0.0.1:54329/workforce")
     assert "shell" in WorkforceConfig.load(config_path, dotenv_path=dotenv_path).database_url
+
+
+def test_consultation_cap_is_configurable_and_bounded(tmp_path, monkeypatch):
+    config_path = tmp_path / "config.toml"
+    WorkforceConfig(max_consultations_per_task=5).save(config_path)
+    assert WorkforceConfig.load(config_path).max_consultations_per_task == 5
+    monkeypatch.setenv("WORKFORCE_MAX_CONSULTATIONS_PER_TASK", "2")
+    assert WorkforceConfig.load(config_path).max_consultations_per_task == 2
+    monkeypatch.setenv("WORKFORCE_MAX_CONSULTATIONS_PER_TASK", "11")
+    with pytest.raises(ValueError):
+        WorkforceConfig.load(config_path)
 
 
 def test_project_learning_can_be_disabled_by_config_or_environment(tmp_path, monkeypatch):

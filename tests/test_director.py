@@ -105,6 +105,34 @@ def test_director_invalid_plan_fallback_keeps_analysis_read_only():
     assert director.last_plan_fallback == "Director must return between one and five tasks"
 
 
+@pytest.mark.parametrize("objective", [
+    "Pelajari StockPrediction dan diskusi dulu saja, jangan lakukan perubahan apapun",
+    "Study this repository; do not make any changes",
+    "Inspect only and report issues; no edits",
+    "Cari tahu kenapa model tidak active tanpa mengubah source",
+])
+def test_director_detects_analysis_only_and_enforces_architect_role(objective):
+    assert Director.is_read_only_objective(objective)
+    model = FakeModel({"tasks": [
+        {"title": "Fix model", "description": "Edit activation code", "role": "ml_engineer",
+         "depends_on": []},
+        {"title": "Run tests", "description": "Run tests", "role": "qa_engineer",
+         "depends_on": []},
+    ]})
+
+    tasks = Director(model).plan(objective, single_task=True)
+
+    assert len(tasks) == 1
+    assert tasks[0].role == "software_architect"
+    assert "READ-ONLY ANALYSIS" in tasks[0].description
+    assert "Do not edit/write files" in tasks[0].description
+
+
+def test_director_keeps_explicit_implementation_request_writable():
+    objective = "Investigate and fix the stock model activation issue"
+    assert not Director.is_read_only_objective(objective)
+
+
 def test_director_direct_mode_collapses_stock_activation_work_into_one_ml_task():
     model = FakeModel({"tasks": [
         {"title": "Inspect registry", "description": "Trace the promotion guard.",

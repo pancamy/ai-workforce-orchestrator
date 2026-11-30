@@ -12,14 +12,45 @@ class Director:
         self.model = model
         self.last_plan_fallback: str | None = None
 
-    def plan(self, objective: str, *, single_task: bool = False) -> list[Task]:
+    @staticmethod
+    def is_read_only_objective(objective: str) -> bool:
+        """Detect analysis requests and explicit no-change constraints deterministically."""
+        lowered = objective.casefold()
+        explicit_no_change = re.search(
+            r"(?:jangan|tidak|tanpa|don't|do not|never|no)\b.{0,80}\b"
+            r"(?:ubah|mengubah|perubahan|edit|menulis|tulis|modify|change|edit|write|implementation|implementasi)\b"
+            r"|\b(?:read[- ]only|inspect only|analysis only|discussion only|diskusi saja|"
+            r"diskusi dulu saja|jangan lakukan perubahan|tanpa perubahan)\b",
+            lowered,
+        )
+        if explicit_no_change:
+            return True
+        analysis_intent = re.search(
+            r"\b(?:analy[sz]e|investigate|inspect|understand|study|explain|identify|find|"
+            r"pelajari|pahami|cari tahu|cari tahu|analisa|analisis|periksa|tinjau|identifikasi|"
+            r"temukan|diskusi|jelaskan)\b",
+            lowered,
+        )
+        change_intent = re.search(
+            r"\b(?:fix|repair|correct|implement|add|update|change|refactor|create|remove|"
+            r"perbaiki|ubah|tambah|buat|hapus|implementasikan)\b",
+            lowered,
+        )
+        return bool(analysis_intent and not change_intent)
+
+    def plan(self, objective: str, *, single_task: bool = False,
+             read_only: bool | None = None) -> list[Task]:
+        read_only = self.is_read_only_objective(objective) if read_only is None else read_only
         roles = ", ".join(k for k in EMPLOYEES if k != "director")
         system = ("You are the AI Director. Return only valid JSON. Plan, do not claim work was done. "
                   "Avoid risky or destructive actions.")
         prompt = (
-            f"Plan {'exactly one implementation task' if single_task else 'one task for a focused code change, at most three concise tasks otherwise'}, using only these roles: {roles}. "
+                f"Plan {'exactly one read-only analysis task' if read_only else 'exactly one implementation task' if single_task else 'one task for a focused code change, at most three concise tasks otherwise'}, using only these roles: {roles}. "
             "Preserve the objective's target, scope and safety constraints in every task; "
             "repeat explicit restrictions in each task description. "
+                + ("This is strictly read-only: assign software_architect, do not propose edits, implementation, tests, commits, or deployment. "
+                    "The executor will enforce read-only tools regardless of your plan. " if read_only else "")
+                +
             "The workflow automatically performs independent code review and pytest QA; "
             "do not create separate code_reviewer or qa_engineer tasks for the same change. "
             "never add changes when the objective says not to modify. "
@@ -37,6 +68,8 @@ class Director:
                 response = parse_json_response(response_text)
                 tasks = self._parse_tasks(response)
                 self.last_plan_fallback = None
+                if read_only:
+                    return self._collapse_read_only_task(objective, tasks)
                 if single_task:
                     return self._collapse_single_task(objective, tasks)
                 return self._consolidate_focused_change(objective, tasks)
@@ -51,9 +84,29 @@ class Director:
                     )
         self.last_plan_fallback = str(last_error or "invalid plan")
         fallback = self._fallback_task(objective)
-        if single_task:
+        if read_only:
+            fallback.role = "software_architect"
+            fallback.description = (
+                "READ-ONLY ANALYSIS. Inspect and report evidence only. Do not edit files, run tests, "
+                "create branches, or commit.\n" + objective
+            )
+        elif single_task:
             fallback.role = self._implementation_role(objective)
         return [fallback]
+
+    @staticmethod
+    def _collapse_read_only_task(objective: str, tasks: list[Task]) -> list[Task]:
+        details = "\n".join(f"- {task.title}: {task.description}" for task in tasks[:5])
+        return [Task(
+            title="Analyze requested topic: " + " ".join(objective.split())[:48],
+            description=("User objective preserved verbatim:\n" + objective + "\n"
+                         "READ-ONLY ANALYSIS: inspect the repository and collect evidence only. "
+                         "Do not edit/write files, run tests or commands, stage, commit, create branches, "
+                         "or deploy. Report findings, unknowns, and relevant paths.\n"
+                         "Planner notes:\n" + details),
+            role="software_architect",
+            dependencies=[],
+        )]
 
     @staticmethod
     def _implementation_role(objective: str) -> str:

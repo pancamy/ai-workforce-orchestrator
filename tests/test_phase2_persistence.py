@@ -228,7 +228,8 @@ def test_process_death_rolls_back_uncommitted_work_and_requires_manual_recovery(
 
 def test_interruption_finalizes_cli_run_without_calling_real_project(tmp_path, monkeypatch):
     db = Database(tmp_path / "state.sqlite")
-    config = WorkforceConfig(state_dir=tmp_path, sandbox_image="sha256:" + "a" * 64)
+    config = WorkforceConfig(state_dir=tmp_path, sandbox_image="sha256:" + "a" * 64,
+                             allow_write=True, allow_git=True, allow_tests=True)
 
     class Model:
         def available(self):

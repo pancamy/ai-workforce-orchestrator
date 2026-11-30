@@ -76,7 +76,10 @@ def start() -> None:
     """Check readiness and initialize persistent local state."""
     config, db, model = services()
     ready, detail = model.available()
-    sandbox_ready, sandbox_detail = sandbox_runtime_status(config.sandbox_image)
+    sandbox_ready, sandbox_detail = (
+        sandbox_runtime_status(config.sandbox_image) if config.sandbox_image
+        else (True, "not configured; optional unless you run with --sandbox")
+    )
     console.print(Panel(
         f"Local AI Workforce {__version__}\nState: {db.display_target}\nModel: {detail}\n"
         f"Sandbox: {sandbox_detail}", title="Readiness"))
@@ -131,7 +134,10 @@ def health() -> None:
     cfg, db, model = services()
     hardware = detect_hardware()
     ready, detail = model.available()
-    sandbox_ready, sandbox_detail = sandbox_runtime_status(cfg.sandbox_image)
+    sandbox_ready, sandbox_detail = (
+        sandbox_runtime_status(cfg.sandbox_image) if cfg.sandbox_image
+        else (True, "not configured; optional unless you run with --sandbox")
+    )
     console.print(f"Model: {detail}")
     console.print(f"Sandbox image: {sandbox_detail}")
     console.print(f"State database: {db.display_target}")
@@ -238,6 +244,23 @@ def _render_progress(event: dict) -> None:
         console.print(f"  Agent result ({event.get('status')}); files changed: {changed}", markup=False)
         if event.get("summary"):
             console.print(Text(f"    {event['summary']}"))
+    elif kind == "consultation_routed":
+        console.print(
+            f"  [Discussion {event.get('consultation')}/{event.get('limit')}] "
+            f"{role_label(str(event.get('employee', '')))} asks "
+            f"{role_label(str(event.get('recipient', '')))}: {event.get('question', '')}",
+            markup=False,
+        )
+    elif kind == "consultation_started":
+        console.print(f"  [Discussion] {role_label(str(event.get('employee', '')))} is consulting "
+                      f"{role_label(str(event.get('recipient', '')))}.", markup=False)
+    elif kind == "consultation_finished":
+        console.print(f"  [Discussion] {role_label(str(event.get('recipient', '')))} replied "
+                      f"({'OK' if event.get('ok') else 'without a verified answer'}).", markup=False)
+        if event.get("answer"):
+            console.print(Text("    " + str(event["answer"])))
+    elif kind == "consultation_rejected":
+        console.print(f"  [Discussion] Consultation request rejected: {event.get('reason', '')}", markup=False)
     elif kind == "agent_failed":
         console.print(f"  Agent failed: {event.get('reason', '')}", markup=False)
     elif kind == "diff_ready":
@@ -336,8 +359,12 @@ def run(
     direct_checkout: bool = typer.Option(
         False,
         "--direct-checkout",
-        help=("Run in the configured checkout itself and create a workforce/<UUID> branch with git checkout -b. "
-              "No linked worktree; host execution is not sandboxed."),
+        help="Run in the configured active checkout/branch, without creating a branch or worktree; host is not sandboxed.",
+    ),
+    sandbox_mode: bool = typer.Option(
+        False,
+        "--sandbox",
+        help="Opt into a disposable Docker snapshot instead of the default active checkout.",
     ),
     direct_timeout: int = typer.Option(
         600,
@@ -358,9 +385,12 @@ def run(
     ),
 ) -> None:
     config, db, model = services()
-    if sum((direct_worktree, direct_checkout, publish_branch)) > 1:
-        console.print("[red]Choose only one of --direct-worktree, --direct-checkout, or --publish-branch.[/red]")
+    selected_modes = sum((direct_worktree, direct_checkout, publish_branch, sandbox_mode))
+    if selected_modes > 1:
+        console.print("[red]Choose only one of --direct-worktree, --direct-checkout, --sandbox, or --publish-branch.[/red]")
         raise typer.Exit(2)
+    if selected_modes == 0:
+        direct_checkout = True
     direct_mode = direct_worktree or direct_checkout
     if direct_test_target is not None and not direct_mode:
         console.print("[red]--direct-test-target requires --direct-worktree or --direct-checkout.[/red]")
@@ -369,25 +399,32 @@ def run(
         console.print("[red]--resume-checkpoint requires --direct-checkout.[/red]")
         raise typer.Exit(2)
     if direct_mode:
+        read_only_request = Director.is_read_only_objective(objective)
         missing_permissions = [name for name, enabled in (
             ("allow_write", config.allow_write), ("allow_git", config.allow_git),
             ("allow_tests", config.allow_tests),
-        ) if not enabled]
+        ) if not enabled and not read_only_request]
+        if read_only_request and not config.allow_read:
+            missing_permissions.append("allow_read")
         if missing_permissions:
             console.print("[red]Direct worktree mode requires explicit permissions: "
                           f"{', '.join(missing_permissions)}[/red]")
             raise typer.Exit(1)
         console.print(
-            "DIRECT HOST MODE: project code and pytest run with your user "
-            "privileges. No Docker isolation; use only a repository you trust.",
+            ("READ-ONLY HOST INSPECTION: agents receive read-only tools for this analysis request. "
+             "No writes, tests, commands, staging, or commits are allowed."
+             if read_only_request else
+             "ACTIVE CHECKOUT HOST MODE: task code/tests run with your user privileges. "
+             "No Docker isolation; use only a repository you trust."),
             markup=False,
         )
     else:
-        try:
-            isolation.require_isolated_execution(config.sandbox_image)
-        except PermissionError as exc:
-            console.print(f"[red]Cannot run: {exc}[/red]")
-            raise typer.Exit(1) from exc
+        if sandbox_mode:
+            try:
+                isolation.require_isolated_execution(config.sandbox_image)
+            except PermissionError as exc:
+                console.print(f"[red]Cannot run: {exc}[/red]")
+                raise typer.Exit(1) from exc
     project = require_project(config)
     checkpoint_record = None
     if resume_checkpoint is not None:
@@ -440,6 +477,7 @@ def run(
         graph.direct_timeout_seconds = direct_timeout
         graph.direct_test_target = direct_test_target
         graph.project_learning_enabled = config.project_learning_enabled
+        graph.max_consultations_per_task = config.max_consultations_per_task
         if checkpoint_record is not None:
             if resume_checkpoint is not None:
                 graph.resume_checkpoint = checkpoint_record

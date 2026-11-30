@@ -6,7 +6,7 @@ A local-first software engineering workforce preview. The CLI uses Ollama, LangG
 
 - macOS on Apple Silicon or Intel; Python 3.11+ (environment observed here: Apple Silicon, macOS 26.5.1, 8 GiB unified memory; Python 3.12 is available).
 - Git and Ollama installed separately.
-- Docker Desktop running locally, with the Workforce sandbox image built as described in [the sandbox guide](docs/guides/SANDBOX_EKSPERIMENTAL.md).
+- Docker Desktop and the digest-pinned Workforce sandbox image are optional for `--sandbox`; build them as described in [the sandbox guide](docs/guides/SANDBOX_EKSPERIMENTAL.md) if you opt in.
 - A local Ollama model. On this 8 GiB machine, start with a small quantized coding model such as `qwen2.5-coder:3b`; larger models may exhaust memory. The default model name is configurable.
 
 ## Install
@@ -17,18 +17,20 @@ Panduan langkah demi langkah dalam Bahasa Indonesia: [Panduan penggunaan](docs/g
 2. Start the database with `docker compose up -d postgres`. PostgreSQL listens on `127.0.0.1:54329` and persists in a named Docker volume.
 3. Install Ollama from its official macOS distribution and start its local service; pull a suitable model, e.g. `ollama pull qwen2.5-coder:3b`.
 4. From this directory, create a Python 3.11+ virtual environment, activate it, and install with `python -m pip install -e '.[dev]'`.
-5. Build the sandbox image using [the sandbox guide](docs/guides/SANDBOX_EKSPERIMENTAL.md), then configure `sandbox_image` with the immutable local image ID.
+5. To use the optional sandbox mode, build its image using [the sandbox guide](docs/guides/SANDBOX_EKSPERIMENTAL.md), then configure `sandbox_image` with the immutable local image ID.
 6. Check `workforce health`, `workforce start`, and `workforce employees`. Existing SQLite state under `state_dir/workforce.sqlite3` is imported to PostgreSQL on first connection and retained as a backup.
-7. Configure a project path only to a disposable Git repository.
-8. After reviewing [security boundaries](docs/reference/SECURITY.md), explicitly enable `allow_write`, `allow_git`, and `allow_tests` only for disposable tests. Do not connect StockMindAI, production, or sensitive code before independent security review.
+7. Configure a project path only to a disposable Git repository. The active-checkout default runs with host privileges; keep mutation permissions off unless needed.
+8. Review [security boundaries](docs/reference/SECURITY.md). Do not connect StockMindAI, production, or sensitive code before independent security review.
 
 ## CLI
 
 - `workforce start` checks Ollama/model availability and initializes local state.
 - `workforce status`, `health`, `employees`, `tasks`, `report` show readiness and persisted state.
-- `workforce run "..."` runs through the configured isolated container when Docker/image/project/permissions are ready; the configured source checkout remains unchanged by default.
+- `workforce run "..."` works in the configured active checkout/branch by default; it creates no new branch or worktree. Mutating tasks require `allow_write`, `allow_git`, and `allow_tests`. Host code/tests run with your account privileges; use only a trusted disposable repository.
+- `workforce run "..." --sandbox` explicitly opts into the configured Docker snapshot workflow. The sandbox is defense in depth, not an independently audited security boundary.
 - `workforce run --direct-worktree "..."` explicitly uses a linked `workforce/<UUID>` worktree in the configured repository and runs Git, pytest, and argv-only host commands. It requires `allow_write`, `allow_git`, and `allow_tests`; commands and repository code run with the user's account privileges, so use only a repository you trust. Active-checkout edits stay untouched and are excluded from the new branch. Direct mode defaults to one implementation task and a 600-second per-operation timeout; use `--direct-test-target tests/test_file.py` to scope automatic QA. Shell interpretation is disabled, but this is not a security sandbox.
-- `workforce run --direct-checkout "..."` is the no-worktree variant: Workforce runs in the configured checkout and stays on the current branch by default. It creates `workforce/<UUID>` with `git checkout -b` only when the task explicitly asks for a new branch. Existing data/output paths are excluded from staging, but commands and repository code run with full user privileges. Use only a repository you trust.
+- `--direct-checkout` remains an explicit alias for the default active-checkout behavior. Workforce stays on the current branch and does not create a branch. `--direct-worktree` remains available as a separate opt-in mode.
+- Deterministically classified analysis-only requests (for example, “inspect only; do not make changes”) receive read-only tools and skip test/stage/commit operations, even when write permissions are enabled.
 - Checkpoints, tasks, messages, approvals and run outputs are stored in PostgreSQL, scoped by repository. Legacy SQLite state is migrated on first startup. `workforce checkpoints` lists checkpoint records; continue context with `workforce run --direct-checkout --resume-checkpoint CHECKPOINT_ID "follow-up"`.
 - `workforce run --publish-branch "..."` explicitly creates a local `workforce/<UUID>` source branch only after all tasks pass QA and review. It does not switch checkout, merge, or push. Use only a clean disposable repository until independent security review; StockMindAI and sensitive/production repositories are not security-certified.
 - `workforce approve TASK_ID` / `reject TASK_ID` records a human decision.

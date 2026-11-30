@@ -101,3 +101,4 @@ class AgentResult(BaseModel):
     files_changed: list[str] = Field(default_factory=list)
     tests: list[str] = Field(default_factory=list)
     status: str
+    consultation: dict[str, str] | None = None

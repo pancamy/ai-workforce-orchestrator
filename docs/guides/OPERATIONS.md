@@ -13,6 +13,8 @@ AI Director, Software Architect, Python Developer, Data Engineer, Machine Learni
 
 ## Current limitations
 
+- Within an assigned task, an employee can request focused, read-only consultations from other employees. The specialist response is saved on the same task and returned to the original employee, which resumes work with the discussion in context. `WORKFORCE_MAX_CONSULTATIONS_PER_TASK` defaults to 3 (range 0–10); specialist turns cannot write files or execute commands/tests. Final discussion synthesis is labeled as model-generated context and cannot override task completion, independent review, or QA evidence. This is bounded consultation, not autonomous debate without limits.
+
 - A local Ollama live disposable workflow and CLI task succeeded: calculator bug fixed, pytest passed, reviewer approved, and a commit stayed in a private `workforce/*` snapshot branch. One successful task is not a general reliability guarantee.
 - Three live sandbox tests passed for source isolation, Docker-network-disabled probes, Git branch/commit, pytest mutation export, hook suppression and cleanup. Some offline integrations mock the sandbox backend and are not security tests. StockMindAI was intentionally not inspected.
 - Initial release serializes tasks (max concurrency setting is reserved but not yet used for parallel execution).

@@ -87,6 +87,7 @@ class WorkforceConfig(ModelLimits):
     # Zero means no per-agent step cap; workflow model budgets remain in force.
     max_agent_steps: int = Field(default=0, ge=0, le=10000)
     max_revisions: int = Field(default=2, ge=0, le=5)
+    max_consultations_per_task: int = Field(default=3, ge=0, le=10)
     workflow_max_model_calls: int = Field(default=32, ge=1, le=10000)
     workflow_max_requested_tokens: int = Field(default=262144, ge=1, le=1_000_000_000)
     command_timeout_seconds: int = Field(default=120, ge=1, le=900)
@@ -128,6 +129,7 @@ class WorkforceConfig(ModelLimits):
             "WORKFORCE_MAX_CONCURRENCY": "max_concurrency",
             "WORKFORCE_MAX_AGENT_STEPS": "max_agent_steps",
             "WORKFORCE_MAX_REVISIONS": "max_revisions",
+            "WORKFORCE_MAX_CONSULTATIONS_PER_TASK": "max_consultations_per_task",
             "WORKFORCE_OLLAMA_CONTEXT_TOKENS": "ollama_context_tokens",
             "WORKFORCE_OLLAMA_OUTPUT_TOKENS": "ollama_output_tokens",
             "WORKFORCE_OLLAMA_MAX_INPUT_BYTES": "ollama_max_input_bytes",
@@ -155,7 +157,8 @@ class WorkforceConfig(ModelLimits):
                 values["project_learning_enabled"] = True
             elif normalized in {"disabled", "no", "false", "0"}:
                 values["project_learning_enabled"] = False
-        for key in ("max_concurrency", "max_agent_steps", "max_revisions"):
+        for key in ("max_concurrency", "max_agent_steps", "max_revisions",
+                "max_consultations_per_task"):
             if key in values:
                 values[key] = int(values[key])
         if values.get("project_path"):
