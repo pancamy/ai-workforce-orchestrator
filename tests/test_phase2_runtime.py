@@ -256,6 +256,49 @@ def test_noop_write_does_not_count_as_a_workspace_change(tmp_path):
     assert "no changes" in result.output
 
 
+def test_identical_failed_tool_request_is_guarded_without_budget_spin():
+    model, tools = Mock(spec=["complete"]), Mock(spec=["dispatch"])
+    model.complete.return_value = json.dumps({
+        "tool": "read_file", "arguments": {"path": "nonexistent/path.py"}})
+    tools.dispatch.return_value = ToolResult(ok=False, output="FileNotFoundError: no such file")
+    result = EmployeeAgent(EMPLOYEES["python_developer"], model, tools, 0).execute(
+        Task(title="Fix", description="Fix addition in calculator.py"))
+    assert result.status == "incomplete"
+    assert model.complete.call_count == 3
+    assert tools.dispatch.call_count == 1
+    assert "same error" in result.actions[1]["output"]
+
+
+def test_read_write_newline_cycle_stops_and_hands_real_change_to_review():
+    model, tools = Mock(spec=["complete"]), Mock(spec=["dispatch"])
+    model.complete.side_effect = [
+        json.dumps({"tool": "read_file", "arguments": {"path": "calculator.py"}}),
+        json.dumps({"tool": "read_file", "arguments": {"path": "calculator.py"}}),
+        json.dumps({"tool": "write_file", "arguments": {
+            "path": "calculator.py", "content": "def add(a, b): return a + b\n"}}),
+        json.dumps({"tool": "read_file", "arguments": {"path": "calculator.py"}}),
+        json.dumps({"tool": "write_file", "arguments": {
+            "path": "calculator.py", "content": "def add(a, b): return a + b"}}),
+        json.dumps({"tool": "read_file", "arguments": {"path": "calculator.py"}}),
+        json.dumps({"tool": "read_file", "arguments": {"path": "calculator.py"}}),
+    ]
+    tools.dispatch.side_effect = [
+        ToolResult(ok=True, output="def add(a, b): return a - b\n"),
+        ToolResult(ok=True, output="Wrote calculator.py", metadata={"changed": True}),
+        ToolResult(ok=True, output="def add(a, b): return a + b\n"),
+        ToolResult(ok=True, output="Wrote calculator.py", metadata={"changed": True}),
+    ]
+
+    result = EmployeeAgent(EMPLOYEES["python_developer"], model, tools, 0).execute(
+        Task(title="Fix addition", description="Fix addition in calculator.py"))
+
+    assert result.status == "completed"
+    assert result.files_changed == ["calculator.py"]
+    assert tools.dispatch.call_count == 2
+    assert model.complete.call_count == 3
+    assert "The workflow must verify it" in result.summary
+
+
 def test_message_persistence_and_prompt_are_bounded(tmp_path):
     database = Database(tmp_path / "state.sqlite")
     task = Task(title="é" * 5000, description="😀" * 10000)

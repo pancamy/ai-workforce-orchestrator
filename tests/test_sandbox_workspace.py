@@ -117,6 +117,8 @@ def test_operation_uses_fixed_container_and_length_prefixed_workspace(monkeypatc
     assert inspect[0][-1] == IMAGE
     assert remove[0][-3:] == ["rm", "-f", result.container_name]
     assert result.exit_code == 0 and result.cleanup_error is None
+    assert "return ['python3','-u','-m','pytest'" in sandbox._SUPERVISOR
+    assert "return ['python3','-I','-u','-m','pytest'" not in sandbox._SUPERVISOR
     assert (workspace / "main.py").read_text(encoding="utf-8") == "updated\n"
 
 

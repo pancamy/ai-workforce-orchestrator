@@ -45,6 +45,25 @@ def test_pytest_runs_inside_pinned_image_and_exports_workspace(tmp_path: Path):
     assert "host-credential" not in (workspace / ".git" / "config").read_text(encoding="utf-8")
 
 
+def test_pytest_imports_top_level_module_from_workspace(tmp_path: Path):
+    workspace = tmp_path / "project"
+    workspace.mkdir(mode=0o700)
+    (workspace / "calculator.py").write_text(
+        "def add(a, b):\n    return a + b\n", encoding="utf-8")
+    tests = workspace / "tests"
+    tests.mkdir()
+    (tests / "test_calculator.py").write_text(
+        "from calculator import add\n"
+        "def test_import_and_add():\n    assert add(2, 3) == 5\n",
+        encoding="utf-8",
+    )
+
+    result = run_operation(workspace, IMAGE, "pytest", target="tests/test_calculator.py", timeout=60)
+
+    assert result.exit_code == 0, result.stdout.decode("utf-8", "replace") + result.stderr.decode("utf-8", "replace")
+    assert b"1 passed" in result.stdout
+
+
 def test_git_branch_commit_pytest_and_hook_are_confined(tmp_path: Path):
     workspace = tmp_path / "task"
     workspace.mkdir(mode=0o700)

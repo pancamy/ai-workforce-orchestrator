@@ -131,6 +131,9 @@ def test_autonomous_task_uses_isolated_worktree_and_persistent_evidence(tmp_path
     task = database.list_tasks()[0]
     assert task.status == "completed", task.error
     assert task.branch.startswith("workforce/")
+    assert "Independent code review: approved." in task.result
+    assert "Sandboxed QA: passed." in task.result
+    assert "no merge was performed" in task.result
     assert outcome["report"].find("verified completed: 1") >= 0
     assert git(repo, "rev-parse", "HEAD") == original_head
     assert git(repo, "status", "--porcelain") == ""

@@ -262,14 +262,22 @@ class WorkforceGraph:
                             review_text += f" Commit failed: {committed.output}"
 
                 if review_ok and qa.ok and commit_ok:
+                    branch_summary = (f"Isolated branch: {branch}. Source branch was not changed; "
+                                      "no merge was performed.")
+                    verified_summary = (
+                        f"Implementation evidence: {execution.summary}\n"
+                        f"Independent code review: approved.\n"
+                        f"Sandboxed QA: passed. {qa.output[-1000:]}\n"
+                        f"{branch_summary}"
+                    )
                     task.status = TaskStatus.COMPLETED
-                    task.result = execution.summary
+                    task.result = verified_summary
                     task.updated_at = utc_now()
                     self.database.save_task(task)
                     self.database.event("task_completed", {"branch": branch,
                                                             "qa": qa.output[-1000:]}, task.id)
                     final_result = {"task_id": task.id, "employee": task.role, "status": "completed",
-                                    "summary": execution.summary, "review": review_text,
+                                    "summary": verified_summary, "review": review_text,
                                     "tests": qa.output[-2000:], "branch": branch}
                     previous_branch = branch
                     break

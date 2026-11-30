@@ -84,8 +84,10 @@ def test_employee_prompt_and_real_result_lead_to_done():
         assert "without ok=true" in prompt and "safety constraints" in prompt
     assert "Step 1/4" in first and "Step 2/4" in second
     assert "list_files ok=True: sample.txt" in second
-    assert 'read_file: {"path":"relative/file.py"}' in first
+    assert 'read_file: {"path": string, exact file path from a successful list_files result}' in first
     assert "write_file:" not in first
+    assert 'Verified existing workspace paths from successful list_files output: ["sample.txt"]' in second
+    assert "relative/file.py" not in first + second
 
 
 def test_employee_failed_action_is_reported_as_unverified():
@@ -124,6 +126,6 @@ def test_developer_prompt_includes_exact_write_contract():
     task = Task(title="Inspect", description="Review the function", role="python_developer")
     EmployeeAgent(EMPLOYEES["python_developer"], model, tools, 1).execute(task)
     prompt = model.complete.call_args.args[1]
-    assert 'read_file: {"path":"relative/file.py"}' in prompt
-    assert 'write_file: {"path":"relative/file.py","content":"complete replacement text"}' in prompt
+    assert 'read_file: {"path": string, exact file path from a successful list_files result}' in prompt
+    assert 'write_file: {"path": string, exact existing file path; "content": string, complete file contents}' in prompt
     assert "read the relevant file once, then use write_file" in prompt

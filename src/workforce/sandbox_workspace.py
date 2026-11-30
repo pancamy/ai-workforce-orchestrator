@@ -621,7 +621,11 @@ def command(op,args):
     if op=='git_commit': return git+['-c','user.name=Workforce','-c','user.email=workforce@localhost','commit','--quiet','-m',args['message']]
     if op=='git_head': return git+['rev-parse','--verify','HEAD']
     if op=='git_diff': return git+['diff','--no-ext-diff','--no-textconv','--no-color',args['base'],'--']
-    if op=='pytest': return ['python3','-I','-u','-m','pytest','-q','-p','no:cacheprovider','/workspace/'+args['target']]
+    # Do not use Python -I here: pytest needs the task workspace on sys.path
+    # to import top-level modules. The container has no host PYTHONPATH, user
+    # site packages are disabled, the cwd is the private /workspace tmpfs, and
+    # network access is disabled.
+    if op=='pytest': return ['python3','-u','-m','pytest','-q','-p','no:cacheprovider','/workspace/'+args['target']]
     raise ValueError('operation is not allowlisted')
 def runchild(argv,timeout):
     env={'PATH':'/usr/local/bin:/usr/bin:/bin','HOME':'/tmp','LANG':'C.UTF-8','PYTHONNOUSERSITE':'1','PYTHONDONTWRITEBYTECODE':'1','GIT_CONFIG_NOSYSTEM':'1','GIT_CONFIG_GLOBAL':'/dev/null','GIT_TERMINAL_PROMPT':'0','GIT_AUTHOR_NAME':'Workforce','GIT_AUTHOR_EMAIL':'workforce@localhost','GIT_COMMITTER_NAME':'Workforce','GIT_COMMITTER_EMAIL':'workforce@localhost'}
