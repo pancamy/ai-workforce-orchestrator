@@ -339,6 +339,28 @@ def test_cli_renders_live_plan_role_qa_review_and_task_events(setup_cli, monkeyp
         assert expected in result.output
 
 
+def test_publish_branch_flag_is_explicit_and_forwarded_to_graph(setup_cli, monkeypatch):
+    runner, _, _ = setup_cli
+    observed = []
+
+    class Graph:
+        def __init__(self, *args):
+            self.publish_to_source = False
+            observed.append(self)
+
+        def invoke(self, objective):
+            return {"results": [{"status": "completed"}], "report": "verified"}
+
+    monkeypatch.setattr(cli, "WorkforceGraph", Graph)
+    default_run = runner.invoke(cli.app, ["run", "objective"])
+    assert default_run.exit_code == 0, default_run.output
+    assert observed[-1].publish_to_source is False
+
+    publish_run = runner.invoke(cli.app, ["run", "objective", "--publish-branch"])
+    assert publish_run.exit_code == 0, publish_run.output
+    assert observed[-1].publish_to_source is True
+
+
 def test_missing_graph_results_must_not_claim_completion(setup_cli, monkeypatch):
     # Mocked graph tests bookkeeping, not isolation or acceptance of a real run.
     runner, _, path = setup_cli

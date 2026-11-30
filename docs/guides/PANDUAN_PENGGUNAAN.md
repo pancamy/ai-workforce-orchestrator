@@ -88,7 +88,8 @@ Ganti placeholder dengan nilai sebenarnya. Izin write/Git/test default-nya mati;
 | `workforce report` | Menampilkan hingga 50 event terbaru, bukan keseluruhan laporan run tersimpan. |
 | `workforce config` | Menampilkan konfigurasi efektif. |
 | `workforce config set KEY VALUE` | Memvalidasi dan menyimpan pengaturan. |
-| `workforce run "deskripsi"` | Membuat snapshot private dan menjalankan workflow melalui container jika preflight/izin lolos. |
+| `workforce run "deskripsi"` | Membuat snapshot private dan menjalankan workflow melalui container jika preflight/izin lolos; checkout sumber tidak diubah. |
+| `workforce run --publish-branch "deskripsi"` | Opt-in: setelah semua task lolos QA dan review, buat branch lokal pada repository sumber. Tidak checkout, merge, atau push. Menolak working tree tracked yang kotor, konflik file untracked, path sensitif, dan perubahan HEAD selama run. |
 | `workforce stop` | Meminta pembatalan kooperatif; tidak langsung menghentikan panggilan yang sedang berlangsung. |
 | `workforce recover RUN_ID` | Dengan konfirmasi, menandai run aktif sebagai abandoned; tidak melanjutkan atau membatalkan prosesnya. |
 | `workforce approve TASK_ID` | Mencatat penerimaan verifikasi QA manual yang sedang menunggu; bukan kelulusan QA otomatis dan tidak melakukan merge. |
@@ -120,7 +121,7 @@ workforce config
 
 `max_agent_steps=0` menghapus batas langkah per agen, **bukan** semua batas workflow. Panggilan Director, agen, dan reviewer berbagi `workflow_max_model_calls` dan `workflow_max_requested_tokens`. Budget token ini menghitung kapasitas yang diminta, bukan token aktual. Jika tugas kelak membutuhkan lebih banyak panggilan, kedua budget dapat dinaikkan secara hati-hati; itu tidak menjamin agen akan selesai atau mencegah pengulangan tool.
 
-Konfigurasi tersimpan atau environment variable dapat mengesampingkan default. Misalnya `WORKFORCE_MAX_AGENT_STEPS` dapat mengubah nilai yang terlihat oleh aplikasi. Periksa hasil `workforce config`; pengaturan environment yang aktif juga dapat ikut tersimpan ketika menjalankan `config set`. Untuk penjelasan setiap parameter, lihat [konfigurasi model](MODEL_CONFIGURATION.md).
+CLI membaca `~/.config/local-ai-workforce/config.toml`, lalu nilai `WORKFORCE_*` dari `.env` di folder aplikasi Workforce, lalu environment shell (prioritas tertinggi). Salin [.env.example](../../.env.example) menjadi `.env` dan isi `WORKFORCE_PROJECT_PATH=/path/absolut/repo`. File `.env` diabaikan Git; jangan commit atau masukkan rahasia ke `.env.example`. `workforce config` menampilkan konfigurasi efektif. `config set` menyimpan semua nilai efektif, termasuk override `.env` atau shell. Untuk penjelasan setiap parameter, lihat [konfigurasi model](MODEL_CONFIGURATION.md).
 
 Model memakai endpoint HTTP(S) loopback saja. Secara default file konfigurasi berada di `~/.config/local-ai-workforce/config.toml` dan database di `~/.local/state/local-ai-workforce/workforce.sqlite3`. Jika `state_dir` diubah, lihat lokasi efektif melalui `workforce config` atau `workforce health`. Lindungi database dan backup karena dapat berisi deskripsi tugas, path, pesan, atau cuplikan kode.
 
@@ -137,7 +138,7 @@ workforce report
 
 Selama `workforce run` berlangsung, terminal menampilkan rencana Director, role yang menerima tiap task, langkah/tool agen, diff perubahan, hasil QA, temuan review, revisi, commit, dan status akhir. Isi file yang dibaca tidak dicetak; diff dan output tes ditampilkan agar perubahan dan bukti dapat diperiksa. Karena diff/output dapat memuat informasi dari repository, gunakan hanya repository disposable.
 
-Review dan QA dijalankan oleh workflow; commit dibuat di branch `workforce/<UUID>` dalam snapshot private. Tidak ada merge/push otomatis. Periksa laporan dan perubahan sebelum tindakan manual. Jangan arahkan ke StockMindAI; lihat [panduan koneksi StockMindAI yang ditunda](STOCKMINDAI_CONNECTION_GUIDE.md).
+Review dan QA dijalankan oleh workflow; commit dibuat di branch `workforce/<UUID>` dalam snapshot private. Tanpa `--publish-branch`, source checkout dan refs Git sumber tidak berubah. Dengan flag itu, hanya dibuat satu branch lokal berdasarkan source HEAD yang diverifikasi; working tree sumber tidak di-checkout atau diubah, dan tidak ada merge/push otomatis. Branch tersebut memuat patch final setelah semua task selesai sukses, QA lulus, dan review menyetujui. Periksa branch dan perubahan sebelum tindakan manual. Fitur ini belum diaudit independen; jangan gunakan pada repo sensitif/produksi sampai ada review keamanan.
 
 ## 8. Menghentikan dan memulihkan run
 

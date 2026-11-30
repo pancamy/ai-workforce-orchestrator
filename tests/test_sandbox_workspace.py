@@ -243,6 +243,7 @@ def test_invalid_branch_rejected(monkeypatch, kwargs):
     ("git_commit", {"message": "first\u2028second"}),
     ("git_commit", {"message": ""}),
     ("git_diff", {"base": "main"}),
+    ("git_export_diff", {"base": "main"}),
     ("git_checkout", {"branch": "main;touch /tmp/pwned"}),
     ("pytest", {"target": "../outside.py"}),
     ("pytest", {"target": "/etc/passwd"}),
@@ -262,6 +263,8 @@ def test_checkout_and_branch_name_are_allowlisted():
     branch = "workforce/123e4567-e89b-42d3-a456-426614174000"
     assert sandbox._arguments("git_checkout", {"branch": branch}) == {"branch": branch}
     assert sandbox._arguments("git_branch_current", {}) == {}
+    base = "a" * 40
+    assert sandbox._arguments("git_export_diff", {"base": base}) == {"base": base}
 
 
 def test_inspected_image_volumes_fail_closed(monkeypatch, tmp_path):

@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import subprocess
@@ -67,6 +68,20 @@ def mock_sandbox_backend(monkeypatch):
                 [sys.executable, "-I", "-m", "pytest", "-q", "-p", "no:cacheprovider", str(target)],
                 cwd=workspace, env=env, capture_output=True, timeout=timeout, check=False,
             )
+        elif operation == "git_export_diff":
+            patch = subprocess.run(common + ["diff", "--no-ext-diff", "--no-textconv", "--no-color",
+                                     arguments["base"], "--"], cwd=workspace, env=env,
+                                    capture_output=True, timeout=timeout, check=False)
+            names = subprocess.run(common + ["-c", "core.quotePath=true", "diff", "--name-only", "-z",
+                                     "--no-ext-diff", "--no-textconv", "--no-color",
+                                     arguments["base"], "--"], cwd=workspace, env=env,
+                                   capture_output=True, timeout=timeout, check=False)
+            if patch.returncode or names.returncode:
+                completed = subprocess.CompletedProcess([], 1, b"", b"git diff failed")
+            else:
+                payload = json.dumps({"patch": base64.b64encode(patch.stdout).decode("ascii"),
+                                      "paths": base64.b64encode(names.stdout).decode("ascii")})
+                completed = subprocess.CompletedProcess([], 0, (payload + "\n").encode(), b"")
         else:
             completed = subprocess.run(commands[operation], cwd=workspace, env=env,
                                        capture_output=True, timeout=timeout, check=False)
@@ -169,6 +184,45 @@ def test_autonomous_task_uses_isolated_worktree_and_persistent_evidence(tmp_path
     assert "work complete" in model.prompts[-1]
 
 
+def test_opt_in_publishes_verified_patch_to_new_source_branch_only(tmp_path):
+    repo = tmp_path / "disposable-project"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    git(repo, "config", "user.name", "Workforce Test")
+    git(repo, "config", "user.email", "test@example.invalid")
+    (repo / "test_smoke.py").write_text("def test_smoke():\n    assert 1 + 1 == 2\n", encoding="utf-8")
+    git(repo, "add", "test_smoke.py")
+    git(repo, "commit", "-m", "initial")
+    original_head = git(repo, "rev-parse", "HEAD")
+
+    state = tmp_path / "state"
+    config = WorkforceConfig(project_path=repo, state_dir=state, allow_git=True,
+                             allow_write=True, allow_tests=True, sandbox_image=TEST_IMAGE)
+    database = Database(state / "workforce.sqlite3")
+    model = ScriptedModel()
+    events = []
+    graph = WorkforceGraph(Director(model), model, ProjectConnector(config), database,
+                           state / "worktrees", max_steps=3, max_revisions=1,
+                           progress_callback=events.append)
+    graph.publish_to_source = True
+
+    outcome = graph.invoke("Create a small status note")
+
+    task = database.list_tasks()[0]
+    branch = task.branch
+    assert task.status == "completed", task.error
+    assert outcome["published_branch"] == branch
+    assert branch.startswith("workforce/")
+    assert "Published to source repository branch" in outcome["report"]
+    assert git(repo, "rev-parse", "HEAD") == original_head
+    assert git(repo, "branch", "--show-current") == "main"
+    assert git(repo, "status", "--porcelain") == ""
+    assert not (repo / "note.txt").exists()
+    assert git(repo, "show", f"{branch}:note.txt") == "work complete"
+    assert any(event["kind"] == "source_branch_published" for event in database.recent_events(100))
+    assert any(event["event"] == "source_branch_published" for event in events)
+
+
 def test_untrusted_review_string_never_approves_and_no_manual_qa_shortcut(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -193,9 +247,12 @@ def test_untrusted_review_string_never_approves_and_no_manual_qa_shortcut(tmp_pa
     model = Model()
     graph = WorkforceGraph(Director(model), model, ProjectConnector(config), database,
                            state / "worktrees", max_steps=3, max_revisions=0)
+    graph.publish_to_source = True
     graph.invoke("Create a small status note")
     assert database.list_tasks()[0].status == "failed"
     assert not database.pending_approvals()
+    assert not git(repo, "branch", "--list", "workforce/*")
+    assert any(event["kind"] == "source_branch_not_published" for event in database.recent_events(100))
 
 
 def test_employee_exception_persists_failed_status(tmp_path):

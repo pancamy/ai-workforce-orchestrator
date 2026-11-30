@@ -7,6 +7,7 @@ from ipaddress import ip_address
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from dotenv import dotenv_values
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from workforce.hardware import detect_hardware, recommend_resources
@@ -108,7 +109,7 @@ class WorkforceConfig(ModelLimits):
         return value
 
     @classmethod
-    def load(cls, path: Path | None = None) -> WorkforceConfig:
+    def load(cls, path: Path | None = None, *, dotenv_path: Path | None = None) -> WorkforceConfig:
         config_path = path or Path.home() / ".config" / "local-ai-workforce" / "config.toml"
         values: dict = {}
         if config_path.exists():
@@ -130,6 +131,15 @@ class WorkforceConfig(ModelLimits):
             "WORKFORCE_MAX_MODEL_CALLS": "workflow_max_model_calls",
             "WORKFORCE_MAX_REQUESTED_TOKENS": "workflow_max_requested_tokens",
         }
+        # An implicit application load may use a project-local .env. Explicit
+        # TOML paths remain deterministic for callers/tests unless dotenv_path
+        # is deliberately supplied. Actual process environment always wins.
+        if dotenv_path is None and path is None:
+            dotenv_path = Path.cwd() / ".env"
+        if dotenv_path is not None and dotenv_path.is_file():
+            dotenv = dotenv_values(dotenv_path, interpolate=False)
+            values.update({env_map[key]: value for key, value in dotenv.items()
+                           if key in env_map and value is not None})
         for env, key in env_map.items():
             if env in os.environ:
                 values[key] = os.environ[env]

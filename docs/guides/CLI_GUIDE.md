@@ -37,20 +37,27 @@ Build the container runtime using [the sandbox guide](SANDBOX_EKSPERIMENTAL.md),
 | `workforce report` | Show up to the 50 most recent events, oldest first within that window; task IDs and details are truncated in the display. This is not the stored workflow run report. |
 | `workforce config` or `workforce config show` | Show the effective configuration. |
 | `workforce config set KEY VALUE` | Validate a field and save the effective configuration to the user's config file. |
-| `workforce run "OBJECTIVE"` | Check project, Ollama and sandbox, snapshot source, plan and run task tools inside the container. |
+| `workforce run "OBJECTIVE"` | Check project, Ollama and sandbox, snapshot source, plan and run task tools inside the container. Source checkout and refs stay unchanged. |
+| `workforce run "OBJECTIVE" --publish-branch` | Explicit opt-in: after all tasks pass QA and review, create a local `workforce/<UUID>` branch in the configured source repository. Does not switch checkout, merge, or push; requires clean tracked files and an unchanged source HEAD. |
 | `workforce stop` | Request cooperative cancellation of the active run, if any. |
 | `workforce recover RUN_ID` | After confirmation, manually abandon the exact active run and release its lock; never resumes it. |
 | `workforce approve TASK_ID` / `workforce reject TASK_ID` | Record decisions for a task's pending approvals under the restrictions below. |
 
 ## Configuration and project selection
 
-Configuration is loaded from `~/.config/local-ai-workforce/config.toml` if present, with supported `WORKFORCE_...` environment variables overriding corresponding file values. `workforce config` shows the effective values, including overrides. `config set` saves the entire effective configuration, so environment overrides can also be written to the file. `state_dir` defaults to `~/.local/state/local-ai-workforce`; the database is `workforce.sqlite3` inside that directory. Use the displayed `state_dir` when it has been changed. Protect the database and backups: they can contain objectives, paths, code excerpts and other sensitive content.
+Configuration is loaded from `~/.config/local-ai-workforce/config.toml`, then supported `WORKFORCE_...` values from `.env` in the current Workforce app directory, then actual shell environment variables (highest precedence). The project `.env` is ignored by Git; copy [the example](../../.env.example) to `.env` and set `WORKFORCE_PROJECT_PATH=/absolute/path/to/repo`. Do not put secrets in `.env.example` or commit `.env`. `workforce config` shows effective values. `config set` saves the entire effective configuration, so dotenv/shell overrides can also be written to the TOML file. `state_dir` defaults to `~/.local/state/local-ai-workforce`; the database is `workforce.sqlite3` inside that directory. Use the displayed `state_dir` when it has been changed. Protect the database and backups: they can contain objectives, paths, code excerpts and other sensitive content.
 
 To configure an **existing disposable Git repository**, substitute its actual absolute path:
 
 ```sh
 workforce config set project_path /absolute/path/to/disposable-repo
 workforce config
+```
+
+Alternatively, put the absolute path in the Workforce app's `.env` file:
+
+```dotenv
+WORKFORCE_PROJECT_PATH=/absolute/path/to/disposable-repo
 ```
 
 The path must resolve to a directory with a `.git` entry; the connector does not discover a project automatically. The `run` preflight checks project and model; the graph verifies the sandbox runtime before planning. Defaults allow reads but disable write, Git and tests; explicitly enable only for a disposable repo. Tasks execute serially even if `max_concurrency` is set above 1. The source checkout is sanitized into a private state snapshot; it is not mounted into Docker.

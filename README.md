@@ -25,7 +25,8 @@ Panduan langkah demi langkah dalam Bahasa Indonesia: [Panduan penggunaan](docs/g
 
 - `workforce start` checks Ollama/model availability and initializes local state.
 - `workforce status`, `health`, `employees`, `tasks`, `report` show readiness and persisted state.
-- `workforce run "..."` runs through the configured isolated container when Docker/image/project/permissions are ready. Verify only on disposable repositories; security acceptance remains limited.
+- `workforce run "..."` runs through the configured isolated container when Docker/image/project/permissions are ready; the configured source checkout remains unchanged by default.
+- `workforce run --publish-branch "..."` explicitly creates a local `workforce/<UUID>` source branch only after all tasks pass QA and review. It does not switch checkout, merge, or push. Use only a clean disposable repository until independent security review; StockMindAI and sensitive/production repositories are not security-certified.
 - `workforce approve TASK_ID` / `reject TASK_ID` records a human decision.
 - `workforce config` shows configuration; `workforce config set FIELD VALUE` changes a setting.
 - `workforce stop` requests cooperative cancellation; an in-progress blocking call is not immediately interrupted. `workforce recover RUN_ID` manually abandons a run after the operator verifies its process and children have stopped; it does not resume a workflow.

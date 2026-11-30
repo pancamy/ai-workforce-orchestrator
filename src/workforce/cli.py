@@ -260,10 +260,28 @@ def _render_progress(event: dict) -> None:
         console.print(f"\n[Task {event.get('task_index')}/{event.get('total_tasks')}] FAILED: {task}",
                       markup=False)
         console.print(Text(f"  Role: {role_label(role)}; {event.get('reason', '')}"))
+    elif kind == "source_publish_ready":
+        console.print("[Publish] Opt-in enabled. Source tracked worktree is clean; capturing base commit.",
+                      markup=False)
+    elif kind == "source_branch_published":
+        console.print(f"[Publish] Created local branch {event.get('branch')} at {event.get('commit')}.",
+                      markup=False)
+        console.print("[Publish] Source checkout was not switched, merged, or pushed.", markup=False)
+    elif kind == "source_branch_publish_failed":
+        console.print(f"[Publish] Branch was not created: {event.get('reason', '')}", markup=False)
+    elif kind == "source_branch_not_published":
+        console.print(f"[Publish] Not publishing: {event.get('reason', '')}", markup=False)
 
 
 @app.command()
-def run(objective: str = typer.Argument(..., help="Software maintenance objective")) -> None:
+def run(
+    objective: str = typer.Argument(..., help="Software maintenance objective"),
+    publish_branch: bool = typer.Option(
+        False,
+        "--publish-branch",
+        help="After all tasks pass QA and review, create a local branch in the configured source repository.",
+    ),
+) -> None:
     config, db, model = services()
     try:
         isolation.require_isolated_execution(config.sandbox_image)
@@ -296,6 +314,7 @@ def run(objective: str = typer.Argument(..., help="Software maintenance objectiv
         graph = WorkforceGraph(Director(run_model), run_model, connector, db,
                                config.state_dir / "worktrees", config.max_agent_steps, config.max_revisions,
                                _render_progress)
+        graph.publish_to_source = publish_branch
         graph.run_id = run_state.id
         if db.cancellation_requested(run_state.id):
             terminal_status = WorkflowStatus.CANCELLED

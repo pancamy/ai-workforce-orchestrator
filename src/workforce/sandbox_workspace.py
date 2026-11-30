@@ -133,6 +133,7 @@ def _arguments(operation: str, args: dict[str, Any]) -> dict[str, Any]:
         "git_commit": {"message"},
         "git_head": set(),
         "git_diff": {"base"},
+        "git_export_diff": {"base"},
         "pytest": {"target"},
     }
     if not isinstance(operation, str) or operation not in allowed:
@@ -172,7 +173,7 @@ def _arguments(operation: str, args: dict[str, Any]) -> dict[str, Any]:
         if message_size > 2000:
             raise ValueError("message exceeds 2000 UTF-8 bytes")
         return {"message": message}
-    if operation == "git_diff":
+    if operation in {"git_diff", "git_export_diff"}:
         base = args["base"]
         if not isinstance(base, str) or not _HASH.fullmatch(base):
             raise ValueError("base must be a full lowercase Git commit hash")
@@ -540,7 +541,7 @@ def checkpath(value,dot=False):
     if any(p in ('','.','..') for p in parts) or any(p=='.git' or p.lower().startswith('.env') for p in parts): raise ValueError('unsafe operation path')
     if any(any(word in p.lower() for word in ('secret','credential','private','production','prod')) for p in parts): raise ValueError('protected operation path')
 def validate(op,args):
-    expected={'git_init':set(),'git_branch':{'branch'},'git_checkout':{'branch'},'git_branch_current':set(),'git_status':set(),'git_stage':{'paths'},'git_commit':{'message'},'git_head':set(),'git_diff':{'base'},'pytest':{'target'}}
+    expected={'git_init':set(),'git_branch':{'branch'},'git_checkout':{'branch'},'git_branch_current':set(),'git_status':set(),'git_stage':{'paths'},'git_commit':{'message'},'git_head':set(),'git_diff':{'base'},'git_export_diff':{'base'},'pytest':{'target'}}
     if not isinstance(op,str) or op not in expected or set(args)!=expected[op]: raise ValueError('operation arguments invalid')
     if op=='git_branch' and (not isinstance(args['branch'],str) or not re.fullmatch(r'workforce/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}',args['branch'])): raise ValueError('branch invalid')
     if op=='git_checkout' and (not isinstance(args['branch'],str) or (args['branch']!='main' and not re.fullmatch(r'workforce/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}',args['branch']))): raise ValueError('branch invalid')
@@ -552,7 +553,7 @@ def validate(op,args):
     if op=='git_commit':
         message=args['message']
         if not isinstance(message,str) or not message.strip() or any(c in message for c in '\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029\0') or len(message.encode('utf-8'))>2000: raise ValueError('commit message invalid')
-    if op=='git_diff' and (not isinstance(args['base'],str) or not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})',args['base'])): raise ValueError('base hash invalid')
+    if op in ('git_diff','git_export_diff') and (not isinstance(args['base'],str) or not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})',args['base'])): raise ValueError('base hash invalid')
     if op=='pytest': checkpath(args['target'],True)
 def extract(stream):
     files=total=dirs=0; seen=set(); kinds={}
@@ -621,6 +622,18 @@ def command(op,args):
     if op=='git_commit': return git+['-c','user.name=Workforce','-c','user.email=workforce@localhost','commit','--quiet','-m',args['message']]
     if op=='git_head': return git+['rev-parse','--verify','HEAD']
     if op=='git_diff': return git+['diff','--no-ext-diff','--no-textconv','--no-color',args['base'],'--']
+    if op=='git_export_diff':
+        script=("import base64,json,subprocess,sys\n"
+                "base=sys.argv[1]\n"
+                "git=['git','-c','core.hooksPath=/dev/null','-c','core.attributesFile=/dev/null','-c','core.fsmonitor=false','-c','credential.helper=','-c','diff.external=']\n"
+                "diff=subprocess.run(git+['diff','--no-ext-diff','--no-textconv','--no-color',base,'--'],capture_output=True,check=False)\n"
+                "names=subprocess.run(git+['-c','core.quotePath=true','diff','--name-only','-z','--no-ext-diff','--no-textconv','--no-color',base,'--'],capture_output=True,check=False)\n"
+                "if diff.returncode or names.returncode: sys.stderr.write('git diff failed'); sys.exit(1)\n"
+                "data={'patch':base64.b64encode(diff.stdout).decode('ascii'),'paths':base64.b64encode(names.stdout).decode('ascii')}\n"
+                "encoded=json.dumps(data,separators=(',',':'))\n"
+                "if len(encoded)>60000: sys.stderr.write('export exceeds limit'); sys.exit(2)\n"
+                "print(encoded)\n")
+        return ['python3','-c',script,args['base']]
     # Do not use Python -I here: pytest needs the task workspace on sys.path
     # to import top-level modules. The container has no host PYTHONPATH, user
     # site packages are disabled, the cwd is the private /workspace tmpfs, and

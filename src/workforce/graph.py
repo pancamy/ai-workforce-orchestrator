@@ -13,6 +13,7 @@ from workforce.director import Director
 from workforce.employees import EMPLOYEES
 from workforce.git_worktree import GitWorktrees
 from workforce.llm import ModelProvider, parse_json_response
+from workforce.project_publisher import ProjectBranchPublisher, ProjectPublishError
 from workforce.schemas import ApprovalRequest, Message, Task, TaskStatus, ToolResult, utc_now
 
 
@@ -21,6 +22,8 @@ class WorkflowState(TypedDict, total=False):
     tasks: list[Task]
     results: list[dict]
     report: str
+    published_branch: str
+    published_commit: str
 
 
 class WorkflowCancelled(Exception):
@@ -40,6 +43,8 @@ class WorkforceGraph:
         self.max_revisions = max_revisions
         self.progress_callback = progress_callback
         self.run_id: str | None = None
+        self.publish_to_source = False
+        self.source_head: str | None = None
         self._tasks: list[Task] = []
         graph = StateGraph(WorkflowState)
         graph.add_node("plan", self._plan)
@@ -65,6 +70,10 @@ class WorkforceGraph:
         if self.connector.sandbox is None:
             raise PermissionError("A configured sandbox runtime is required before workflow planning")
         self.connector.sandbox.verify_runtime()
+        self.source_head = None
+        if self.publish_to_source:
+            self.source_head = ProjectBranchPublisher(self.connector.repository).capture_clean_head()
+            self._notify_progress("source_publish_ready", head=self.source_head)
         self._tasks = []
         try:
             self._check_cancelled()
@@ -122,7 +131,7 @@ class WorkforceGraph:
             timeout=self.connector.config.command_timeout_seconds,
         )
         try:
-            worktrees.initialize()
+            worktrees.initialize(expected_source_head=self.source_head)
         except Exception as exc:  # noqa: BLE001 - sandbox setup failure must stop execution
             for task_index, task in enumerate(state["tasks"], start=1):
                 task.status = TaskStatus.FAILED
@@ -365,6 +374,23 @@ class WorkforceGraph:
                 final_result["status"] = str(task.status)
                 final_result["summary"] = task.error
             results.append(final_result)
+        if self.publish_to_source:
+            all_completed = bool(results) and all(item.get("status") == TaskStatus.COMPLETED for item in results)
+            branch = previous_branch if previous_branch != "main" else ""
+            if all_completed and branch:
+                try:
+                    commit = worktrees.publish_branch(branch)
+                    self._notify_progress("source_branch_published", branch=branch, commit=commit)
+                    self.database.event("source_branch_published", {"branch": branch, "commit": commit})
+                    return {"results": results, "published_branch": branch, "published_commit": commit}
+                except (ProjectPublishError, RuntimeError, OSError, ValueError) as exc:
+                    self._notify_progress("source_branch_publish_failed", reason=str(exc))
+                    self.database.event("source_branch_publish_failed", {"error": str(exc)})
+                    results.append({"status": "publish_failed", "summary": str(exc)})
+            else:
+                reason = "Not all tasks completed successfully"
+                self._notify_progress("source_branch_not_published", reason=reason)
+                self.database.event("source_branch_not_published", {"reason": reason})
         return {"results": results}
 
     def _review(self, state: WorkflowState) -> dict:
@@ -381,4 +407,7 @@ class WorkforceGraph:
         report = f"Objective: {state['objective']}\nTasks: {len(state['tasks'])}; verified completed: {completed}\n"
         report += "\n".join(f"- {task.title} [{task.status}]: {task.result or task.error or 'No result'}"
                              for task in state["tasks"])
+        if state.get("published_branch"):
+            report += (f"\n\nPublished to source repository branch: {state['published_branch']} "
+                       f"(commit {state.get('published_commit', 'unknown')}). No checkout or merge was performed.")
         return {"report": report}

@@ -1,5 +1,7 @@
 """Opt-in end-to-end Docker test for the local pytest-capable image."""
 
+import base64
+import json
 import os
 from pathlib import Path
 
@@ -108,6 +110,30 @@ def test_git_branch_commit_pytest_and_hook_are_confined(tmp_path: Path):
     assert f"## {branch}" in status.stdout.decode()
     assert b"return a + b + 0" in diff.stdout
     assert not sentinel.exists()
+
+
+def test_git_export_diff_returns_patch_and_nul_delimited_paths(tmp_path: Path):
+    workspace = tmp_path / "task"
+    workspace.mkdir(mode=0o700)
+    (workspace / "calculator.py").write_text("def add(a, b): return a - b\n", encoding="utf-8")
+    init = run_operation(workspace, IMAGE, "git_init", timeout=60)
+    assert init.exit_code == 0
+    stage = run_operation(workspace, IMAGE, "git_stage", paths=["."])
+    assert stage.exit_code == 0
+    commit = run_operation(workspace, IMAGE, "git_commit", message="baseline")
+    assert commit.exit_code == 0
+    head = run_operation(workspace, IMAGE, "git_head")
+    assert head.exit_code == 0
+
+    (workspace / "calculator.py").write_text("def add(a, b): return a + b\n", encoding="utf-8")
+    exported = run_operation(workspace, IMAGE, "git_export_diff", base=head.stdout.decode().strip())
+
+    assert exported.exit_code == 0, exported.stderr.decode("utf-8", "replace")
+    payload = json.loads(exported.stdout)
+    assert base64.b64decode(payload["patch"]) == run_operation(
+        workspace, IMAGE, "git_diff", base=head.stdout.decode().strip()
+    ).stdout
+    assert base64.b64decode(payload["paths"]) == b"calculator.py\0"
 
 
 def test_untrusted_tests_cannot_read_host_sentinel_write_root_or_use_network(tmp_path: Path):
