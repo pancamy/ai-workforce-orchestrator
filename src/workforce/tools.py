@@ -47,7 +47,8 @@ class WorkspaceTools:
     def _protected(parts: tuple[str, ...]) -> bool:
         for part in parts:
             name = part.lower()
-            if (name in {".git", ".ssh", "config", "settings"}
+            if (name in {".git", ".ssh", "config", "settings", ".venv", "venv", "env",
+                         "node_modules", ".tox", ".pytest_cache", "__pycache__"}
                     or name.startswith(".env")
                     or name.endswith((".pem", ".key", ".p12", ".pfx", ".sqlite", ".sqlite3",
                                       ".db", ".gguf", ".onnx", ".safetensors", ".pt", ".pth"))

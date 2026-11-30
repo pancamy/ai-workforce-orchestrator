@@ -37,6 +37,26 @@ def test_snapshot_copies_binary_files_and_excludes_git_and_sensitive_names(tmp_p
     assert stat.S_IMODE((destination / "nested" / "ordinary.txt").stat().st_mode) == 0o600
 
 
+def test_snapshot_skips_local_environment_directories_before_inspecting_symlinks(tmp_path):
+    source = tmp_path / "repo"
+    source.mkdir()
+    (source / "app.py").write_text("print('safe source')\n")
+    outside = tmp_path / "outside-python"
+    outside.write_text("not copied")
+    environment_bin = source / ".venv" / "bin"
+    environment_bin.mkdir(parents=True)
+    (environment_bin / "python").symlink_to(outside)
+    (source / "node_modules").mkdir()
+    (source / "node_modules" / "tool").symlink_to(outside)
+
+    destination = snapshot_workspace(source, _private_root(tmp_path / "private"))
+
+    assert (destination / "app.py").exists()
+    assert not (destination / ".venv").exists()
+    assert not (destination / "node_modules").exists()
+    assert outside.read_text() == "not copied"
+
+
 @pytest.mark.parametrize("entry_type", ["symlink", "hardlink", "fifo"])
 def test_snapshot_rejects_symlinks_hardlinks_and_special_files(tmp_path, entry_type):
     source = tmp_path / "repo"

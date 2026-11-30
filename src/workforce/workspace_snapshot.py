@@ -66,11 +66,14 @@ class _CopyBudget:
 
 
 def _protected(parts: tuple[str, ...]) -> bool:
-    """Match WorkspaceTools' protected-name policy without importing its dependencies."""
+    """Skip Git, sensitive paths, and common local environment/dependency directories."""
     for part in parts:
         name = part.lower()
         if (
-            name in {".git", ".ssh", "config", "settings"}
+            name in {
+                ".git", ".ssh", "config", "settings", ".venv", "venv", "env",
+                "node_modules", ".tox", ".pytest_cache", "__pycache__",
+            }
             or name.startswith(".env")
             or name.endswith((
                 ".pem", ".key", ".p12", ".pfx", ".sqlite", ".sqlite3", ".db",
