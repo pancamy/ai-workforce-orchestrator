@@ -192,7 +192,11 @@ class EmployeeAgent:
                 return result
             memory_tools = ("remember, share_knowledge" if self.database is not None else "")
             direct_tools = ("run_command", "search_code") if self.direct_terminal else ()
-            employee_tools = (*self.employee.tools, *direct_tools)
+            base_tools = self.employee.tools
+            if (self.direct_terminal
+                    and getattr(vars(self.tools).get("direct_executor"), "workflow_managed_commit", False)):
+                base_tools = tuple(name for name in base_tools if name != "git_commit")
+            employee_tools = (*base_tools, *direct_tools)
             available_tools = tuple(name for name in employee_tools if name not in temporarily_blocked_tools)
             allowed_tools = ", ".join(available_tools) + (f", {memory_tools}" if memory_tools else "")
             tool_contracts = _tool_contracts(self.employee, self.database, available_tools)

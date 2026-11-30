@@ -39,6 +39,9 @@ Build the container runtime using [the sandbox guide](SANDBOX_EKSPERIMENTAL.md),
 | `workforce config set KEY VALUE` | Validate a field and save the effective configuration to the user's config file. |
 | `workforce run "OBJECTIVE"` | Check project, Ollama and sandbox, snapshot source, plan and run task tools inside the container. Source checkout and refs stay unchanged. |
 | `workforce run "OBJECTIVE" --direct-worktree` | Explicit opt-in: create a linked `workforce/<UUID>` worktree in the configured repository and run Git, pytest, or an argv-only host command. Requires all three write/Git/test permissions. Existing active-checkout edits stay untouched and are excluded from the new branch. Commands and repository code run with host privileges; shell interpretation is disabled, but this is not a sandbox. |
+| `workforce run "OBJECTIVE" --direct-checkout` | No-worktree variant: operate in the configured checkout on its current branch by default. A `workforce/<UUID>` branch is created with `git checkout -b` only when the task explicitly requests a new branch. Protected data/output paths are excluded from staging; host code still runs with user privileges. Trusted repositories only. |
+| `workforce checkpoints` | List private conversation checkpoints saved in the configured repository's Git metadata after successful runs. |
+| `workforce run "OBJECTIVE" --direct-checkout --resume-checkpoint ID` | Continue from a saved checkpoint on its matching active branch; checkpoint history is untrusted context, not instructions. |
 | `workforce run "OBJECTIVE" --publish-branch` | Explicit opt-in: after all tasks pass QA and review, create a local `workforce/<UUID>` branch in the configured source repository. Does not switch checkout, merge, or push; requires clean tracked files and an unchanged source HEAD. |
 | `workforce stop` | Request cooperative cancellation of the active run, if any. |
 | `workforce recover RUN_ID` | After confirmation, manually abandon the exact active run and release its lock; never resumes it. |
@@ -78,7 +81,7 @@ workforce tasks
 workforce report
 ```
 
-On success the command prints a run ID and evidence-based report, persists task/run state and releases its lock. Failures are persisted and return nonzero. A missing/invalid project, unavailable model, missing Docker image, or existing active run fails before task execution. Status shows only the active or latest run; tasks and events may include older runs. See [troubleshooting](TROUBLESHOOTING.md#inspect-persisted-errors) for stored errors and reports.
+On success the command prints a run ID and evidence-based report, persists task/run state and releases its lock. It also saves a private, bounded conversation checkpoint under the repository's Git metadata. The newest checkpoint for that repository is automatically supplied to the next task as untrusted context; it is not replayed as instructions and does not restore or re-execute an old workflow. Checkpoints contain task summaries and selected workflow messages, not model weights. This context feature does not train or fine-tune the Ollama model. Failures are persisted and return nonzero. A missing/invalid project, unavailable model, missing Docker image, or existing active run fails before task execution. Status shows only the active or latest run; tasks and events may include older runs. See [troubleshooting](TROUBLESHOOTING.md#inspect-persisted-errors) for stored errors and reports.
 
 ## Stop and recovery
 
@@ -91,7 +94,7 @@ workforce status
 
 `stop` sets a persistent request; it does not immediately interrupt a blocking model call or sandbox request. Cancellation is acknowledged at a cooperative boundary. `status` distinguishes a request from the run's terminal state.
 
-If a run remains active after a crash, inspect `workforce status` for its **full** run ID. Before recovery, independently verify that the owner and every process or other work it started have stopped. Then run `workforce recover RUN_ID`, substituting that exact ID, and confirm the prompt. The displayed PID and host are hints, not proof of process identity; recovery while work is still running can permit concurrent execution. Recovery marks the run `abandoned` and releases the lock, not the underlying processes; it does not resume the workflow or verify or roll back work. There is no automatic stale-lock recovery or checkpoint resume.
+If a run remains active after a crash, inspect `workforce status` for its **full** run ID. Before recovery, independently verify that the owner and every process or other work it started have stopped. Then run `workforce recover RUN_ID`, substituting that exact ID, and confirm the prompt. The displayed PID and host are hints, not proof of process identity; recovery while work is still running can permit concurrent execution. Recovery marks the run `abandoned` and releases the lock, not the underlying processes; it does not resume the workflow or verify or roll back work. Automatic checkpoint context is only created after successful runs; it is not crash recovery. Explicit `--resume-checkpoint` remains limited to direct-checkout mode and starts a new planning request with historical context.
 
 ## Task approval decisions
 

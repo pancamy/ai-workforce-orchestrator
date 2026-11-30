@@ -71,7 +71,7 @@ def _protected(parts: tuple[str, ...]) -> bool:
         name = part.lower()
         if (
             name in {
-                ".git", ".ssh", "config", "settings", ".venv", "venv", "env",
+                ".git", ".workforce", ".ssh", "config", "settings", ".venv", "venv", "env",
                 "node_modules", ".tox", ".pytest_cache", "__pycache__",
             }
             or name.startswith(".env")

@@ -12,6 +12,7 @@ from rich.table import Table
 from rich.text import Text
 
 from workforce import __version__, isolation
+from workforce.checkpoints import CheckpointError, RepositoryCheckpoints
 from workforce.config import WorkforceConfig
 from workforce.connector import ProjectConnector
 from workforce.database import Database, RunAlreadyActive
@@ -260,7 +261,9 @@ def _render_progress(event: dict) -> None:
     elif kind == "task_completed":
         console.print(f"\n[Task {event.get('task_index')}/{event.get('total_tasks')}] COMPLETED: {task}",
                       markup=False)
-        console.print(f"  Role: {role_label(role)}; review approved; QA passed; branch: {event.get('branch')}",
+        branch_note = "active checkout" if event.get("direct_checkout") else "linked worktree"
+        console.print(f"  Role: {role_label(role)}; review approved; QA passed; "
+                      f"branch: {event.get('branch')} ({branch_note})",
                       markup=False)
     elif kind == "task_failed":
         console.print(f"\n[Task {event.get('task_index')}/{event.get('total_tasks')}] FAILED: {task}",
@@ -282,6 +285,26 @@ def _render_progress(event: dict) -> None:
         if event.get("source_changes_excluded"):
             console.print("[Direct] Existing tracked edits in the active checkout are left untouched "
                           "and are not included in this branch.", markup=False)
+    elif kind == "direct_checkout_ready":
+        if event.get("create_branch"):
+            console.print(f"[Direct] Will create a new branch from {event.get('base_commit')} in the "
+                          f"configured checkout (currently {event.get('current_branch')}).", markup=False)
+        else:
+            console.print(f"[Direct] Will stay on active branch {event.get('current_branch')} "
+                          f"at {event.get('base_commit')}; no new branch requested.", markup=False)
+        if event.get("source_changes_present"):
+            console.print("[Direct] Existing data/output/sensitive paths are filtered from agent staging; "
+                          "review the final git status before using the branch.", markup=False)
+    elif kind == "direct_checkout_branch_created":
+        console.print(f"[Direct] Created and checked out {event.get('branch')} in the configured repo; "
+                      "the active branch has changed.", markup=False)
+    elif kind == "checkpoint_created":
+        console.print(f"[Checkpoint] Saved {event.get('checkpoint_id')} on {event.get('branch')} "
+                      f"at {event.get('head')}. Resume with --resume-checkpoint {event.get('checkpoint_id')}.",
+                      markup=False)
+    elif kind == "checkpoint_failed":
+        console.print(f"[Checkpoint] Could not save repository checkpoint: {event.get('reason', '')}",
+                      markup=False)
 
 
 @app.command()
@@ -298,6 +321,12 @@ def run(
         help=("Use a linked worktree in the configured repository and run pytest/Git on the host. "
               "Trusted repositories only; this is not sandboxed."),
     ),
+    direct_checkout: bool = typer.Option(
+        False,
+        "--direct-checkout",
+        help=("Run in the configured checkout itself and create a workforce/<UUID> branch with git checkout -b. "
+              "No linked worktree; host execution is not sandboxed."),
+    ),
     direct_timeout: int = typer.Option(
         600,
         "--direct-timeout",
@@ -310,15 +339,24 @@ def run(
         "--direct-test-target",
         help="Relative pytest file/directory for automatic QA in direct mode; omit to run the full suite.",
     ),
+    resume_checkpoint: str | None = typer.Option(
+        None,
+        "--resume-checkpoint",
+        help="Continue conversation context from a repository checkpoint UUID (direct-checkout mode only).",
+    ),
 ) -> None:
     config, db, model = services()
-    if direct_worktree and publish_branch:
-        console.print("[red]Choose either --direct-worktree or --publish-branch, not both.[/red]")
+    if sum((direct_worktree, direct_checkout, publish_branch)) > 1:
+        console.print("[red]Choose only one of --direct-worktree, --direct-checkout, or --publish-branch.[/red]")
         raise typer.Exit(2)
-    if direct_test_target is not None and not direct_worktree:
-        console.print("[red]--direct-test-target is available only with --direct-worktree.[/red]")
+    direct_mode = direct_worktree or direct_checkout
+    if direct_test_target is not None and not direct_mode:
+        console.print("[red]--direct-test-target requires --direct-worktree or --direct-checkout.[/red]")
         raise typer.Exit(2)
-    if direct_worktree:
+    if resume_checkpoint is not None and not direct_checkout:
+        console.print("[red]--resume-checkpoint requires --direct-checkout.[/red]")
+        raise typer.Exit(2)
+    if direct_mode:
         missing_permissions = [name for name, enabled in (
             ("allow_write", config.allow_write), ("allow_git", config.allow_git),
             ("allow_tests", config.allow_tests),
@@ -328,7 +366,7 @@ def run(
                           f"{', '.join(missing_permissions)}[/red]")
             raise typer.Exit(1)
         console.print(
-            "[bold red]DIRECT HOST MODE:[/bold red] project code and pytest run with your user "
+            "DIRECT HOST MODE: project code and pytest run with your user "
             "privileges. No Docker isolation; use only a repository you trust.",
             markup=False,
         )
@@ -338,7 +376,27 @@ def run(
         except PermissionError as exc:
             console.print(f"[red]Cannot run: {exc}[/red]")
             raise typer.Exit(1) from exc
-    require_project(config)
+    project = require_project(config)
+    checkpoint_record = None
+    if resume_checkpoint is not None:
+        try:
+            checkpoint_record = RepositoryCheckpoints(project).load(resume_checkpoint)
+            if checkpoint_record.get("status") != "completed":
+                raise CheckpointError("Only completed-task checkpoints can be resumed safely")
+        except CheckpointError as exc:
+            console.print(f"[red]Cannot resume checkpoint: {exc}[/red]")
+            raise typer.Exit(1) from exc
+    else:
+        try:
+            checkpoint_record = RepositoryCheckpoints(project).latest()
+            if checkpoint_record is not None:
+                console.print(
+                    f"Loaded recent project context from checkpoint "
+                    f"{checkpoint_record.get('checkpoint_id')}; it is context only.",
+                    markup=False,
+                )
+        except (CheckpointError, OSError, ValueError) as exc:
+            console.print(f"[yellow]Project context unavailable: {exc}[/yellow]", markup=False)
     ready, detail = model.available()
     if not ready:
         console.print(f"[red]Cannot run: {detail}[/red]")
@@ -366,8 +424,17 @@ def run(
                                _render_progress)
         graph.publish_to_source = publish_branch
         graph.direct_worktree = direct_worktree
+        graph.direct_checkout = direct_checkout
         graph.direct_timeout_seconds = direct_timeout
         graph.direct_test_target = direct_test_target
+        if checkpoint_record is not None:
+            if resume_checkpoint is not None:
+                graph.resume_checkpoint = checkpoint_record
+            graph.resume_context = str(checkpoint_record.get("continuation_context", ""))
+            console.print(
+                f"Using project context from checkpoint {checkpoint_record.get('checkpoint_id')}.",
+                markup=False,
+            )
         graph.run_id = run_state.id
         if db.cancellation_requested(run_state.id):
             terminal_status = WorkflowStatus.CANCELLED
@@ -463,6 +530,35 @@ def report() -> None:
     table.add_column("When"); table.add_column("Task"); table.add_column("Event"); table.add_column("Details")
     for event in reversed(events):
         table.add_row(event["created_at"], (event["task_id"] or "-")[:8], event["kind"], event["details"][:160])
+    console.print(table)
+
+
+@app.command("checkpoints")
+def checkpoints(limit: int = typer.Option(20, min=1, max=100, help="Maximum checkpoints to show.")) -> None:
+    """List repository-local direct-checkout conversation checkpoints."""
+    config, _, _ = services()
+    project = require_project(config)
+    try:
+        entries = RepositoryCheckpoints(project).list(limit=limit)
+    except (CheckpointError, OSError, ValueError) as exc:
+        console.print(f"[red]Cannot list checkpoints: {exc}[/red]")
+        raise typer.Exit(1) from exc
+    if not entries:
+        console.print("No repository checkpoints found.")
+        return
+    console.print("Checkpoint IDs (copy exactly):", markup=False)
+    for entry in entries:
+        console.print(str(entry.get("checkpoint_id", "")), markup=False, soft_wrap=True)
+    table = Table(title="Repository conversation checkpoints")
+    table.add_column("ID", style="cyan")
+    table.add_column("Created")
+    table.add_column("Status")
+    table.add_column("Branch")
+    table.add_column("Objective")
+    for entry in entries:
+        table.add_row(str(entry.get("checkpoint_id", "")), str(entry.get("created_at", "")),
+                      str(entry.get("status", "")), str(entry.get("branch", "")),
+                      str(entry.get("objective", ""))[:80])
     console.print(table)
 
 

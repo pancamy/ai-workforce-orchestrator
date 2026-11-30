@@ -50,7 +50,7 @@ class WorkspaceTools:
     def _protected(parts: tuple[str, ...]) -> bool:
         for part in parts:
             name = part.lower()
-            if (name in {".git", ".DS_Store", ".ssh", "config", "settings", ".venv", "venv", "env",
+            if (name in {".git", ".DS_Store", ".workforce", ".ssh", "config", "settings", ".venv", "venv", "env",
                          "node_modules", ".tox", ".pytest_cache", "__pycache__"}
                     or name.startswith(".env")
                     or name.endswith((".pem", ".key", ".p12", ".pfx", ".sqlite", ".sqlite3",
@@ -417,7 +417,8 @@ class WorkspaceTools:
         if not branch_result.ok:
             return branch_result
         branch = branch_result.output.strip()
-        if not branch.startswith("workforce/"):
+        if (not branch.startswith("workforce/")
+            and not getattr(self.direct_executor, "allow_non_workforce_branch_commit", False)):
             raise PermissionError("Agents may commit only on workforce/* task branches")
         added = self.sandbox_operation("git_stage", paths=["."])
         if not added.ok:

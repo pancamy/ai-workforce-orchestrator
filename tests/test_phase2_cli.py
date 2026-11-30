@@ -7,6 +7,7 @@ import typer
 from typer.testing import CliRunner
 
 from workforce import cli
+from workforce.checkpoints import RepositoryCheckpoints
 from workforce.config import WorkforceConfig
 from workforce.database import Database
 from workforce.schemas import ApprovalRequest, Task, TaskStatus, WorkflowStatus
@@ -390,17 +391,126 @@ def test_direct_worktree_requires_existing_permissions_and_is_forwarded(setup_cl
 
     incompatible = runner.invoke(
         cli.app,
-        ["run", "objective", "--direct-worktree", "--publish-branch"],
+        ["run", "objective", "--direct-checkout", "--publish-branch"],
     )
     assert incompatible.exit_code == 2
-    assert "not both" in incompatible.output
+    assert "only one" in incompatible.output
 
     invalid_test_scope = runner.invoke(
         cli.app,
         ["run", "objective", "--direct-test-target", "tests/test_one.py"],
     )
     assert invalid_test_scope.exit_code == 2
-    assert "only with --direct-worktree" in invalid_test_scope.output
+    assert "requires --direct-worktree or --direct-checkout" in invalid_test_scope.output
+
+
+def test_direct_checkout_flag_is_forwarded_to_graph(setup_cli, monkeypatch):
+    runner, config, _ = setup_cli
+    config.allow_write = True
+    config.allow_git = True
+    config.allow_tests = True
+    observed = []
+
+    class Graph:
+        def __init__(self, *args):
+            self.direct_checkout = False
+            self.direct_worktree = False
+            self.publish_to_source = False
+            observed.append(self)
+
+        def invoke(self, objective):
+            return {"results": [{"status": "completed"}], "report": "verified"}
+
+    monkeypatch.setattr(cli, "WorkforceGraph", Graph)
+    result = runner.invoke(cli.app, ["run", "objective", "--direct-checkout"])
+
+    assert result.exit_code == 0, result.output
+    assert "DIRECT HOST MODE" in result.output
+    assert observed[-1].direct_checkout is True
+    assert observed[-1].direct_worktree is False
+
+
+def test_repository_checkpoint_list_and_resume_context(setup_cli, monkeypatch):
+    runner, config, _ = setup_cli
+    config.allow_write = True
+    config.allow_git = True
+    config.allow_tests = True
+    checkpoint_id = RepositoryCheckpoints(config.project_path).create({
+        "run_id": "old-run",
+        "status": "completed",
+        "branch": "main",
+        "head": "a" * 40,
+        "objective": "Investigate model promotion",
+        "continuation_context": "Previous context: the evidence verifier is still missing.",
+        "tasks": [],
+    })
+
+    listed = runner.invoke(cli.app, ["checkpoints"])
+    assert listed.exit_code == 0, listed.output
+    assert checkpoint_id in listed.output
+
+    observed = []
+
+    class Graph:
+        def __init__(self, *args):
+            self.direct_checkout = False
+            self.direct_worktree = False
+            self.publish_to_source = False
+            self.resume_context = None
+            self.resume_checkpoint = None
+            observed.append(self)
+
+        def invoke(self, objective):
+            return {"results": [{"status": "completed"}], "report": "continued"}
+
+    monkeypatch.setattr(cli, "WorkforceGraph", Graph)
+    resumed = runner.invoke(cli.app, [
+        "run", "Continue the model investigation", "--direct-checkout",
+        "--resume-checkpoint", checkpoint_id,
+    ])
+
+    assert resumed.exit_code == 0, resumed.output
+    assert observed[-1].resume_checkpoint["checkpoint_id"] == checkpoint_id
+    assert "Previous context" in observed[-1].resume_context
+
+
+def test_run_automatically_uses_latest_project_context(setup_cli, monkeypatch):
+    runner, config, _ = setup_cli
+    checkpoint_id = RepositoryCheckpoints(config.project_path).create({
+        "status": "completed",
+        "branch": "main",
+        "head": "a" * 40,
+        "objective": "previous task",
+        "continuation_context": "The last task established the API contract.",
+        "tasks": [],
+    })
+    observed = []
+
+    class Graph:
+        def __init__(self, *args):
+            observed.append(self)
+
+        def invoke(self, objective):
+            return {"results": [{"status": "completed"}], "report": "continued"}
+
+    monkeypatch.setattr(cli, "WorkforceGraph", Graph)
+    result = runner.invoke(cli.app, ["run", "continue in this project"])
+
+    assert result.exit_code == 0, result.output
+    assert checkpoint_id in result.output
+    assert "The last task established the API contract." in observed[-1].resume_context
+    assert getattr(observed[-1], "resume_checkpoint", None) is None
+
+
+def test_checkpoint_resume_requires_direct_checkout(setup_cli):
+    runner, config, _ = setup_cli
+    checkpoint_id = RepositoryCheckpoints(config.project_path).create({
+        "status": "completed", "branch": "main", "head": "b" * 40,
+        "objective": "prior", "continuation_context": "prior context", "tasks": [],
+    })
+    result = runner.invoke(cli.app, ["run", "continue", "--resume-checkpoint", checkpoint_id])
+    assert result.exit_code == 2
+    assert "requires --direct-checkout" in result.output
 
 
 def test_missing_graph_results_must_not_claim_completion(setup_cli, monkeypatch):

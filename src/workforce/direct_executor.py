@@ -104,8 +104,9 @@ class DirectHostExecutor:
             return "."
         parts = [part for part in value.split("/") if part not in {"", "."}]
         protected_names = {
-            ".git", ".ssh", "config", "settings", ".venv", "venv", "env",
-            "node_modules", ".tox", ".pytest_cache", "__pycache__",
+            ".git", ".workforce", ".ssh", "config", "settings", ".venv", "venv", "env",
+            "node_modules", ".tox", ".pytest_cache", "__pycache__", "data", "artifacts",
+            "backups", "logs", "command_outputs",
         }
         protected_suffixes = (".pem", ".key", ".p12", ".pfx", ".sqlite", ".sqlite3",
                               ".db", ".gguf", ".onnx", ".safetensors", ".pt", ".pth")
@@ -172,14 +173,41 @@ class DirectHostExecutor:
         if operation == "git_branch_current":
             return self._execute(operation, ["branch", "--show-current"])
         if operation == "git_status":
-            return self._execute(operation, ["status", "--short", "--branch", "--untracked-files=all"])
+            branch = self._execute("git_branch_current", ["branch", "--show-current"])
+            if branch.exit_code != 0:
+                return branch
+            raw = self._execute("git_status_raw", ["status", "--porcelain=v1", "-z",
+                                                    "--untracked-files=all"])
+            if raw.exit_code != 0 or raw.stdout_truncated:
+                return raw
+            safe: list[str] = []
+            for record in raw.stdout.split(b"\0"):
+                if not record:
+                    continue
+                if len(record) < 4 or record[2:3] != b" ":
+                    continue
+                code, path_bytes = record[:2], record[3:]
+                if b"R" in code or b"C" in code:
+                    continue
+                try:
+                    path = self._safe_relative(os.fsdecode(path_bytes))
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                safe.append(f"{code.decode('ascii', 'replace')} {path}")
+            header = branch.stdout.decode("utf-8", "replace").strip()
+            lines = [f"## {header}" if header else "## HEAD (no branch)", *safe]
+            return SandboxResult(
+                operation="git_status", stdout="\n".join(lines).encode(), stderr=b"",
+                exit_code=0, timed_out=False, stdout_truncated=False, stderr_truncated=False,
+                container_name="direct-host-worktree",
+            )
         if operation == "git_head":
             return self._execute(operation, ["rev-parse", "--verify", "HEAD^{commit}"])
         if operation == "git_branch":
             branch = arguments.get("branch")
             if not isinstance(branch, str) or not _BRANCH.fullmatch(branch):
                 raise ValueError("branch must be workforce/<canonical UUID>")
-            return self._execute(operation, ["switch", "-c", branch])
+            return self._execute(operation, ["checkout", "-b", branch])
         if operation == "git_checkout":
             branch = arguments.get("branch")
             if not isinstance(branch, str) or not (
@@ -436,5 +464,91 @@ class DirectGitWorktrees:
             raise PermissionError("Path is outside the direct task worktree")
         result = self._run("git_status")
         if result.exit_code != 0:
+            raise DirectExecutionError(result.stderr.decode("utf-8", "replace")[:2000])
+        return result.stdout.decode("utf-8", "replace").strip()
+
+
+class DirectCheckoutBranches:
+    """Use the configured repository checkout itself, creating a Workforce branch in place."""
+
+    def __init__(self, repository: Path, *, create_branch: bool = False, timeout: int = 600):
+        self.repository = repository.expanduser().resolve(strict=True)
+        self.worktree_root = self.repository
+        self.timeout = timeout
+        self.run_root = self.repository
+        self.workspace = self.repository
+        self.default_branch = ""
+        self.base_commit = ""
+        self.source_changes_present = False
+        self.create_branch_requested = create_branch
+        self.branch_created = False
+        self.sandbox = None
+        self.executor: DirectHostExecutor | None = None
+
+    def preflight(self) -> None:
+        root = Path(DirectGitWorktrees._git(
+            self.repository, "rev-parse", "--show-toplevel", timeout=self.timeout
+        ))
+        if root.resolve(strict=True) != self.repository:
+            raise DirectExecutionError("Direct checkout mode requires project_path to be the Git root")
+        self.base_commit = DirectGitWorktrees._git(
+            self.repository, "rev-parse", "--verify", "HEAD^{commit}", timeout=self.timeout
+        )
+        self.default_branch = DirectGitWorktrees._git(
+            self.repository, "branch", "--show-current", timeout=self.timeout
+        ) or self.base_commit
+        status = DirectGitWorktrees._git(
+            self.repository, "status", "--porcelain=v1", "--untracked-files=no", timeout=self.timeout
+        )
+        self.source_changes_present = bool(status)
+        self.executor = DirectHostExecutor(
+            self.repository, self.repository, base_branch=self.default_branch, timeout=self.timeout
+        )
+        self.executor.allow_non_workforce_branch_commit = True
+        self.executor.workflow_managed_commit = True
+
+    def initialize(self) -> Path:
+        if self.executor is None:
+            self.preflight()
+        return self.repository
+
+    def create(self, task_id: str, base: str | None = None) -> tuple[Path, str]:
+        if self.executor is None:
+            self.preflight()
+        try:
+            task_uuid = uuid.UUID(task_id)
+        except (ValueError, AttributeError) as exc:
+            raise ValueError("Task ID must be a canonical UUID") from exc
+        if str(task_uuid) != task_id:
+            raise ValueError("Task ID must be a canonical UUID")
+        head = DirectGitWorktrees._git(
+            self.repository, "rev-parse", "--verify", "HEAD^{commit}", timeout=self.timeout
+        )
+        if head != self.base_commit:
+            raise DirectExecutionError("Source HEAD changed after direct-checkout preflight")
+        current_branch = DirectGitWorktrees._git(
+            self.repository, "branch", "--show-current", timeout=self.timeout
+        ) or self.base_commit
+        if current_branch != self.default_branch:
+            raise DirectExecutionError("Active branch changed after direct-checkout preflight")
+        assert self.executor is not None
+        if self.create_branch_requested:
+            branch = f"workforce/{task_uuid}"
+            created = self.executor.run(self.repository, "git_branch", branch=branch)
+            if created.exit_code != 0 or created.timed_out:
+                raise DirectExecutionError(created.stderr.decode("utf-8", "replace")[:2000]
+                                           or "git checkout -b failed")
+            self.branch_created = True
+        else:
+            branch = DirectGitWorktrees._git(
+                self.repository, "branch", "--show-current", timeout=self.timeout
+            ) or self.base_commit
+        return self.repository, branch
+
+    def status(self, worktree: Path) -> str:
+        if worktree.resolve(strict=True) != self.repository or self.executor is None:
+            raise PermissionError("Path is outside the configured direct-checkout repository")
+        result = self.executor.run(self.repository, "git_status")
+        if result.exit_code != 0 or result.timed_out:
             raise DirectExecutionError(result.stderr.decode("utf-8", "replace")[:2000])
         return result.stdout.decode("utf-8", "replace").strip()

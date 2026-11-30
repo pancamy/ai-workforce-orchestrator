@@ -30,8 +30,9 @@ class ProjectConnector:
         direct_executor: DirectHostExecutor | None = None,
     ) -> WorkspaceTools:
         root = authorized_worktree.resolve(strict=True)
-        if root == self.repository or self.worktree_root not in root.parents:
-            raise PermissionError("Agents may access only Workforce task worktrees inside the configured worktree root")
+        direct_checkout = direct_executor is not None and root == self.repository
+        if not direct_checkout and (root == self.repository or self.worktree_root not in root.parents):
+            raise PermissionError("Agents may access only authorized Workforce worktrees")
         if sandbox is not None and direct_executor is not None:
             raise ValueError("A task worktree cannot use sandbox and direct host execution simultaneously")
         selected_sandbox = sandbox if sandbox is not None else (None if direct_executor else self.sandbox)

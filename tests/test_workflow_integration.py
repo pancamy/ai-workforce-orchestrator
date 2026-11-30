@@ -269,6 +269,64 @@ def test_direct_worktree_mode_runs_task_on_host_linked_branch(tmp_path, monkeypa
                for event in database.recent_events(100))
 
 
+def test_direct_checkout_mode_runs_in_configured_repository_and_branches_in_place(tmp_path, monkeypatch):
+    from workforce.direct_executor import DirectHostExecutor
+
+    monkeypatch.setattr(DirectHostExecutor, "_project_python", lambda self: sys.executable)
+    repo = tmp_path / "direct-checkout-project"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    git(repo, "config", "user.name", "Workforce Test")
+    git(repo, "config", "user.email", "test@example.invalid")
+    (repo / "test_smoke.py").write_text(
+        "def test_smoke():\n    assert 1 + 1 == 2\n", encoding="utf-8")
+    (repo / "data").mkdir()
+    database_file = repo / "data" / "state.sqlite3"
+    database_file.write_bytes(b"committed fixture")
+    git(repo, "add", "test_smoke.py", "data/state.sqlite3")
+    git(repo, "commit", "-m", "initial")
+    base_head = git(repo, "rev-parse", "HEAD")
+    database_file.write_bytes(b"user local state")
+    (repo / "command_outputs").mkdir()
+    (repo / "command_outputs" / "user.txt").write_text("leave untouched", encoding="utf-8")
+
+    state = tmp_path / "state"
+    config = WorkforceConfig(project_path=repo, state_dir=state, allow_git=True,
+                             allow_write=True, allow_tests=True, sandbox_image=None)
+    database = Database(state / "workforce.sqlite3")
+    model = ScriptedModel()
+    graph = WorkforceGraph(Director(model), model, ProjectConnector(config), database,
+                           state / "worktrees", max_steps=3, max_revisions=1)
+    graph.direct_checkout = True
+    graph.direct_test_target = "test_smoke.py"
+
+    outcome = graph.invoke("Create a small status note")
+
+    task = database.list_tasks()[0]
+    assert task.status == "completed", task.error
+    assert task.branch == "main"
+    assert outcome["results"][0]["status"] == "completed"
+    assert git(repo, "branch", "--show-current") == "main"
+    assert git(repo, "rev-parse", "HEAD^1") == base_head
+    assert (repo / "note.txt").read_text(encoding="utf-8") == "work complete\n"
+    assert database_file.read_bytes() == b"user local state"
+    assert (repo / "command_outputs" / "user.txt").read_text(encoding="utf-8") == "leave untouched"
+    assert "data/state.sqlite3" not in git(repo, "diff-tree", "--no-commit-id", "--name-only",
+                                            "-r", "HEAD")
+    assert "1 passed" in outcome["report"]
+    checkpoint_event = next((event for event in database.recent_events(100)
+                             if event["kind"] == "repository_checkpoint_failed"), None)
+    assert "repository_checkpoint_id" in outcome, checkpoint_event
+    checkpoint_id = outcome["repository_checkpoint_id"]
+    from workforce.checkpoints import RepositoryCheckpoints
+
+    checkpoint = RepositoryCheckpoints(repo).load(checkpoint_id)
+    assert checkpoint["branch"] == task.branch
+    assert checkpoint["head"] == git(repo, "rev-parse", "HEAD")
+    assert "Create a small status note" in checkpoint["continuation_context"]
+    assert "Repository checkpoint: " + checkpoint_id in outcome["report"]
+
+
 def test_untrusted_review_string_never_approves_and_no_manual_qa_shortcut(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()

@@ -10,8 +10,9 @@ import pytest
 
 from workforce.agent import EmployeeAgent
 from workforce.config import WorkforceConfig
-from workforce.direct_executor import DirectGitWorktrees, DirectHostExecutor
+from workforce.direct_executor import DirectCheckoutBranches, DirectGitWorktrees, DirectHostExecutor
 from workforce.employees import EMPLOYEES
+from workforce.graph import WorkforceGraph
 from workforce.schemas import Task
 from workforce.tools import WorkspaceTools
 
@@ -99,6 +100,110 @@ def test_direct_mode_excludes_tracked_source_changes_and_leaves_them_untouched(t
     assert (workspace / "app.py").read_text(encoding="utf-8") == "def answer(): return 42\n"
     assert (repository / "app.py").read_text(encoding="utf-8") == "modified\n"
     assert "M app.py" in git(repository, "status", "--short")
+
+
+def test_direct_checkout_mode_creates_branch_in_configured_repo_and_preserves_user_files(tmp_path):
+    repository = tmp_path / "repo"
+    create_repository(repository)
+    (repository / "data").mkdir()
+    database_file = repository / "data" / "market_prediction.db"
+    database_file.write_bytes(b"user database before")
+    (repository / "command_outputs").mkdir()
+    output_file = repository / "command_outputs" / "prior.txt"
+    output_file.write_text("user output before", encoding="utf-8")
+    manager = DirectCheckoutBranches(repository, create_branch=True)
+    manager.preflight()
+    repo_path, branch = manager.create(str(uuid.uuid4()))
+    assert repo_path == repository
+    assert git(repository, "branch", "--show-current") == branch
+    worktree_entries = git(repository, "worktree", "list", "--porcelain").splitlines()
+    assert sum(line.startswith("worktree ") for line in worktree_entries) == 1
+
+    (repository / "src_change.py").write_text("source change\n", encoding="utf-8")
+    assert manager.executor is not None
+    staged = manager.executor.run(repository, "git_stage", paths=["."])
+    staged_diff = manager.executor.run(
+        repository, "git_diff", base=git(repository, "rev-parse", "HEAD")
+    )
+
+    assert staged.exit_code == 0
+    assert b"src_change.py" in staged_diff.stdout
+    assert b"market_prediction.db" not in staged_diff.stdout
+    assert b"prior.txt" not in staged_diff.stdout
+    assert database_file.read_bytes() == b"user database before"
+    assert output_file.read_text(encoding="utf-8") == "user output before"
+    assert "?? data/" in git(repository, "status", "--short")
+    assert "?? command_outputs/" in git(repository, "status", "--short")
+
+
+@pytest.mark.parametrize("objective", [
+    "Perbaiki prediksi saham tanpa membuat branch baru",
+    "Fix model activation and stay on the current branch",
+])
+def test_direct_checkout_stays_on_current_branch_unless_task_explicitly_requests_branch(objective):
+    from workforce.graph import WorkforceGraph
+
+    assert WorkforceGraph._objective_requests_new_branch(objective) is False
+
+
+@pytest.mark.parametrize("objective", [
+    "Buat branch baru untuk memperbaiki promosi model",
+    "Create a new branch for the fix",
+    "Jalankan git checkout -b untuk tugas ini",
+])
+def test_direct_checkout_branch_requires_explicit_request(objective):
+    from workforce.graph import WorkforceGraph
+
+    assert WorkforceGraph._objective_requests_new_branch(objective) is True
+
+
+@pytest.mark.parametrize("objective", [
+    "Perbaiki jalur prediksi BBCA",
+    "Investigate why candidate models stay validated",
+    "Jangan buat branch baru; tetap di branch aktif",
+])
+def test_direct_checkout_does_not_create_new_branch_without_explicit_request(objective):
+    assert WorkforceGraph._objective_requests_new_branch(objective) is False
+
+
+@pytest.mark.parametrize("objective", [
+    "Buat branch baru untuk perbaikan ini",
+    "Create a new branch for the fix",
+    "Use git checkout -b for this task",
+])
+def test_direct_checkout_creates_new_branch_only_on_explicit_request(objective):
+    assert WorkforceGraph._objective_requests_new_branch(objective) is True
+
+
+def test_direct_checkout_stage_hides_protected_data_from_agent_and_commit(tmp_path):
+    repository = tmp_path / "repo"
+    create_repository(repository)
+    (repository / "data").mkdir()
+    db_file = repository / "data" / "cache.sqlite3"
+    db_file.write_bytes(b"baseline")
+    git(repository, "add", "data/cache.sqlite3")
+    git(repository, "commit", "-q", "-m", "track fixture database")
+    manager = DirectCheckoutBranches(repository)
+    manager.preflight()
+    _, branch = manager.create(str(uuid.uuid4()))
+    assert manager.executor is not None
+    (repository / "src_change.py").write_text("new source\n", encoding="utf-8")
+    db_file.write_bytes(b"local user state")
+    (repository / "command_outputs").mkdir()
+    (repository / "command_outputs" / "prior.txt").write_text("prior output", encoding="utf-8")
+
+    staged = manager.executor.run(repository, "git_stage", paths=["."])
+    status = manager.executor.run(repository, "git_status")
+    diff = manager.executor.run(repository, "git_diff", base=git(repository, "rev-parse", "HEAD"))
+
+    assert staged.exit_code == status.exit_code == diff.exit_code == 0
+    assert git(repository, "branch", "--show-current") == branch
+    assert "data/cache.sqlite3" not in status.stdout.decode()
+    assert "command_outputs" not in status.stdout.decode()
+    assert b"src_change.py" in diff.stdout
+    assert b"cache.sqlite3" not in diff.stdout
+    assert b"prior.txt" not in diff.stdout
+    assert db_file.read_bytes() == b"local user state"
 
 
 def test_direct_executor_rejects_arbitrary_and_unsafe_operations(tmp_path):
@@ -196,7 +301,7 @@ def test_direct_auto_stage_excludes_database_and_still_stages_source_files(tmp_p
     assert staged.exit_code == diff.exit_code == status.exit_code == 0
     assert b"app.py" in diff.stdout
     assert b"state.sqlite3" not in diff.stdout
-    assert b"state.sqlite3" in status.stdout
+    assert b"state.sqlite3" not in status.stdout
     assert (workspace / "state.sqlite3").read_bytes() != original_database
     assert (repository / "state.sqlite3").read_bytes() == original_database
 
