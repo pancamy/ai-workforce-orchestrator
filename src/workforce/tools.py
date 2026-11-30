@@ -7,6 +7,7 @@ from pathlib import Path
 
 from workforce import isolation
 from workforce.config import WorkforceConfig
+from workforce.direct_executor import DirectHostExecutor
 from workforce.sandbox_workspace import SandboxResult, SandboxWorkspace
 from workforce.schemas import ToolResult
 
@@ -24,13 +25,15 @@ class WorkspaceTools:
     """Filesystem and command tools confined to a configured project/worktree."""
 
     def __init__(self, root: Path, config: WorkforceConfig, *, writable: bool | None = None,
-                 sandbox: SandboxWorkspace | None = None):
+                 sandbox: SandboxWorkspace | None = None,
+                 direct_executor: DirectHostExecutor | None = None):
         self.root = root.expanduser().resolve(strict=True)
         root_stat = self.root.stat()
         self._root_identity = (root_stat.st_dev, root_stat.st_ino)
         self.config = config
         self.writable = config.allow_write if writable is None else writable
         self.sandbox = sandbox
+        self.direct_executor = direct_executor
 
     def _path(self, relative: str) -> Path:
         candidate = (self.root / relative).resolve(strict=False)
@@ -47,7 +50,7 @@ class WorkspaceTools:
     def _protected(parts: tuple[str, ...]) -> bool:
         for part in parts:
             name = part.lower()
-            if (name in {".git", ".ssh", "config", "settings", ".venv", "venv", "env",
+            if (name in {".git", ".DS_Store", ".ssh", "config", "settings", ".venv", "venv", "env",
                          "node_modules", ".tox", ".pytest_cache", "__pycache__"}
                     or name.startswith(".env")
                     or name.endswith((".pem", ".key", ".p12", ".pfx", ".sqlite", ".sqlite3",
@@ -118,6 +121,29 @@ class WorkspaceTools:
     def _list_files(self, relative: str) -> str:
         parts = self._parts(relative)
         with self._directory(parts) as directory:
+            if self.direct_executor is not None:
+                root = self.root.joinpath(*parts)
+                if not root.is_dir():
+                    raise NotADirectoryError(relative)
+                # Direct-mode root listing stays shallow; recursively enumerating
+                # a large project can flood model context and needlessly reveal
+                # filenames under data/output directories. Agents can narrow the
+                # path or use the bounded source search tool.
+                parent_parts = root.relative_to(self.root).parts
+                entries: list[str] = []
+                for name in os.listdir(directory):
+                    if self._protected((*parent_parts, name)):
+                        continue
+                    candidate = root / name
+                    try:
+                        info = candidate.lstat()
+                    except OSError:
+                        continue
+                    if stat.S_ISDIR(info.st_mode) or (
+                        stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                    ):
+                        entries.append(candidate.relative_to(self.root).as_posix())
+                return "\n".join(sorted(entries)[:300])
             entries = []
             for name in os.listdir(directory):
                 if self._protected((*parts, name)):
@@ -130,12 +156,99 @@ class WorkspaceTools:
                     entries.append("/".join((*parts, name)))
             return "\n".join(sorted(entries)[:300])
 
+    def _search_code(self, query: str, relative: str = ".") -> str:
+        """Search literal text in bounded regular source files, returning exact paths/lines."""
+        parts = self._parts(relative)
+        if not isinstance(query, str) or not query.strip():
+            if not parts:
+                return ("No literal query was provided. Root entries (shallow; choose a code directory):\n"
+                        + self._list_files("."))
+            root = self.root.joinpath(*parts)
+            if not root.is_dir():
+                raise ValueError("search_code requires a literal query or directory path")
+            paths: list[str] = []
+            for current, directories, filenames in os.walk(root, topdown=True, followlinks=False):
+                current_path = Path(current)
+                parent_parts = current_path.relative_to(self.root).parts
+                directories[:] = sorted(
+                    name for name in directories
+                    if not self._protected((*parent_parts, name))
+                    and not (current_path / name).is_symlink()
+                )
+                for name in sorted(filenames):
+                    candidate_parts = (*parent_parts, name)
+                    if self._protected(candidate_parts):
+                        continue
+                    candidate = current_path / name
+                    try:
+                        info = candidate.lstat()
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                        paths.append(candidate.relative_to(self.root).as_posix())
+                        if len(paths) >= 100:
+                            return ("No literal query was provided. Exact files under the requested "
+                                    "directory, first 100:\n" + "\n".join(paths))
+            return ("No literal query was provided. Exact files under the requested directory:\n"
+                    + "\n".join(paths))
+        if len(query) > 200:
+            raise ValueError("search query must be at most 200 characters")
+        with self._directory(parts):
+            root = self.root.joinpath(*parts)
+            if not root.is_dir():
+                raise NotADirectoryError(relative)
+        matches: list[str] = []
+        scanned_files = 0
+        for current, directories, filenames in os.walk(root, topdown=True, followlinks=False):
+            current_path = Path(current)
+            relative_parent = current_path.relative_to(self.root).parts
+            directories[:] = sorted(
+                name for name in directories
+                if not self._protected((*relative_parent, name))
+                and not (current_path / name).is_symlink()
+            )
+            for name in sorted(filenames):
+                scanned_files += 1
+                if scanned_files > 20_000:
+                    return "Search stopped at the 20000-file safety bound. Matches so far:\n" + "\n".join(matches)
+                if self._protected((*relative_parent, name)):
+                    continue
+                candidate = current_path / name
+                try:
+                    info = candidate.lstat()
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 1_000_000:
+                        continue
+                    with candidate.open("rb") as stream:
+                        raw = stream.read(1_000_001)
+                    if len(raw) > 1_000_000 or b"\0" in raw:
+                        continue
+                    text = raw.decode("utf-8")
+                except (OSError, UnicodeDecodeError):
+                    continue
+                for line_number, line in enumerate(text.splitlines(), start=1):
+                    if query in line:
+                        relative_path = candidate.relative_to(self.root).as_posix()
+                        matches.append(f"{relative_path}:{line_number}:{line[:240]}")
+                        if len(matches) >= 80:
+                            return "\n".join(matches)
+        return "\n".join(matches) if matches else "No literal matches found."
+
     def _read_file(self, relative: str) -> str:
         parts = self._parts(relative)
         if not parts:
             raise ValueError("Requested path is not a file")
         with self._directory(parts[:-1]) as directory, ExitStack() as stack:
-            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            try:
+                fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                             dir_fd=directory)
+            except FileNotFoundError as exc:
+                matches = self._find_file_paths(parts[-1])
+                if matches:
+                    raise FileNotFoundError(
+                        f"File not found at {relative!r}. Exact matching paths in this workspace: "
+                        f"{', '.join(matches)}. Retry read_file using one exact path."
+                    ) from exc
+                raise
             stack.callback(os.close, fd)
             if self._check_regular(fd).st_size > self.config.max_file_bytes:
                 raise ValueError("File exceeds configured read limit")
@@ -151,6 +264,42 @@ class WorkspaceTools:
             if len(data) > self.config.max_file_bytes:
                 raise ValueError("File exceeds configured read limit")
             return data.decode("utf-8")
+
+    def _find_file_paths(self, basename: str, *, max_entries: int = 20_000,
+                         max_matches: int = 10) -> list[str]:
+        """Find exact basename matches without following links or entering protected dirs."""
+        matches: list[str] = []
+        entries_seen = 0
+        requested = "".join(character.lower() for character in basename if character.isalnum())
+        for current, directories, filenames in os.walk(self.root, topdown=True, followlinks=False):
+            current_path = Path(current)
+            relative_parent = current_path.relative_to(self.root).parts
+            directories[:] = sorted(
+                name for name in directories
+                if not self._protected((*relative_parent, name))
+                and not (current_path / name).is_symlink()
+            )
+            for name in filenames:
+                entries_seen += 1
+                if entries_seen > max_entries:
+                    return matches
+                candidate_name = "".join(
+                    character.lower() for character in Path(name).stem if character.isalnum()
+                )
+                similar_basename = (name == basename or bool(requested and candidate_name)
+                                    and (requested in candidate_name or candidate_name in requested))
+                if not similar_basename or self._protected((*relative_parent, name)):
+                    continue
+                candidate = current_path / name
+                try:
+                    info = candidate.lstat()
+                except OSError:
+                    continue
+                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                    matches.append(candidate.relative_to(self.root).as_posix())
+                    if len(matches) >= max_matches:
+                        return matches
+        return matches
 
     def _write_file(self, relative: str, content: str) -> str:
         parts = self._parts(relative)
@@ -184,6 +333,13 @@ class WorkspaceTools:
                 if not self.config.allow_read:
                     raise PermissionError("Repository read permission is disabled")
                 return ToolResult(ok=True, output=self._list_files(arguments.get("path", ".")))
+            if name == "search_code":
+                if not self.config.allow_read:
+                    raise PermissionError("Repository read permission is disabled")
+                if self.direct_executor is None:
+                    raise PermissionError("search_code is available only in direct-worktree mode")
+                return ToolResult(ok=True, output=self._search_code(
+                    str(arguments.get("query", "")), str(arguments.get("path", "."))))
             if name == "read_file":
                 if not self.config.allow_read:
                     raise PermissionError("Repository read permission is disabled")
@@ -206,6 +362,12 @@ class WorkspaceTools:
                 if not self.config.allow_tests:
                     raise PermissionError("Test execution is disabled; explicitly enable allow_tests")
                 return self._run_tests(arguments.get("path", "."))
+            if name == "run_command":
+                if not self.config.allow_tests:
+                    raise PermissionError("Host command execution is disabled; enable allow_tests explicitly")
+                if self.direct_executor is None:
+                    raise PermissionError("run_command is available only in --direct-worktree mode")
+                return self._result(self.direct_executor.run_command(self.root, arguments.get("argv")))
             if name in {"git_status", "git_diff"}:
                 if not self.config.allow_git:
                     raise PermissionError("Git inspection is disabled; explicitly enable allow_git")
@@ -235,7 +397,10 @@ class WorkspaceTools:
         return self.sandbox_operation("pytest", target=relative)
 
     def sandbox_operation(self, operation: str, **arguments) -> ToolResult:
-        """Execute a fixed backend operation against this private task snapshot."""
+        """Execute a fixed Git/test operation using the explicitly selected backend."""
+        if self.direct_executor is not None:
+            result = self.direct_executor.run(self.root, operation, **arguments)
+            return self._result(result)
         image = isolation.require_isolated_execution(self.config.sandbox_image)
         if self.sandbox is None or self.sandbox.image != image:
             raise PermissionError("A sandbox client bound to the configured image is required")

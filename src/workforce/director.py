@@ -10,13 +10,14 @@ from workforce.schemas import Task
 class Director:
     def __init__(self, model: ModelProvider):
         self.model = model
+        self.last_plan_fallback: str | None = None
 
-    def plan(self, objective: str) -> list[Task]:
+    def plan(self, objective: str, *, single_task: bool = False) -> list[Task]:
         roles = ", ".join(k for k in EMPLOYEES if k != "director")
         system = ("You are the AI Director. Return only valid JSON. Plan, do not claim work was done. "
                   "Avoid risky or destructive actions.")
         prompt = (
-            f"Plan one task for a focused code change, at most three concise tasks otherwise, using only these roles: {roles}. "
+            f"Plan {'exactly one implementation task' if single_task else 'one task for a focused code change, at most three concise tasks otherwise'}, using only these roles: {roles}. "
             "Preserve the objective's target, scope and safety constraints in every task; "
             "repeat explicit restrictions in each task description. "
             "The workflow automatically performs independent code review and pytest QA; "
@@ -35,6 +36,9 @@ class Director:
             try:
                 response = parse_json_response(response_text)
                 tasks = self._parse_tasks(response)
+                self.last_plan_fallback = None
+                if single_task:
+                    return self._collapse_single_task(objective, tasks)
                 return self._consolidate_focused_change(objective, tasks)
             except (TypeError, ValueError) as exc:
                 last_error = exc
@@ -45,7 +49,88 @@ class Director:
                         "using exact earlier task titles or zero-based earlier indices. Do not use self, "
                         "forward, duplicate, or ambiguous dependencies."
                     )
-        raise ValueError(f"Director failed to produce a valid plan after three attempts: {last_error}") from last_error
+        self.last_plan_fallback = str(last_error or "invalid plan")
+        fallback = self._fallback_task(objective)
+        if single_task:
+            fallback.role = self._implementation_role(objective)
+        return [fallback]
+
+    @staticmethod
+    def _implementation_role(objective: str) -> str:
+        lowered = objective.lower()
+        if any(term in lowered for term in ("stock", "forex", "prediction", "forecast",
+                                             "model", "training", "machine learning")):
+            return "ml_engineer"
+        if any(term in lowered for term in ("data pipeline", "dataset", "schema", "migration")):
+            return "data_engineer"
+        if any(term in lowered for term in ("docker", "ci/cd", "deployment", "deploy", "build")):
+            return "devops_engineer"
+        return "python_developer"
+
+    @classmethod
+    def _collapse_single_task(cls, objective: str, tasks: list[Task]) -> list[Task]:
+        """Turn a multi-role direct-repository plan into one implementation assignment."""
+        role = cls._implementation_role(objective)
+        implementation_roles = {"python_developer", "data_engineer", "ml_engineer", "devops_engineer"}
+        candidates = [task for task in tasks if task.role in implementation_roles]
+        selected = next((task for task in candidates if task.role == role), None)
+        if selected is None and candidates:
+            selected = candidates[0]
+            role = selected.role
+        if selected is None:
+            selected = cls._fallback_task(objective)
+            selected.role = role
+        lines = []
+        for task in tasks:
+            detail = f"- {task.title}: {task.description}"
+            if detail not in lines:
+                lines.append(detail)
+        selected.title = "Implement requested change: " + " ".join(objective.split())[:48]
+        selected.description = (
+            f"User objective preserved verbatim: {objective}\n"
+            "Implement the requested change in this one assigned task. Preserve every scope/safety "
+            "constraint. The workflow will independently review the diff and run tests.\n"
+            "Consolidated plan details:\n" + "\n".join(lines)
+        )
+        selected.role = role
+        selected.dependencies = []
+        return [selected]
+
+    @staticmethod
+    def _fallback_task(objective: str) -> Task:
+        """Keep a run usable when a small local model cannot format a valid plan.
+
+        Preserve the exact request in one task. Clear analysis-only requests go to
+        the read-only architect role rather than being silently reinterpreted as
+        implementation work.
+        """
+        lowered = objective.lower()
+        analysis_request = any(phrase in lowered for phrase in (
+            "analyze", "analyse", "investigate", "inspect", "understand", "study", "review",
+            "why", "cari tahu", "pelajari", "analisa", "analisis", "pahami", "kenapa",
+        ))
+        modification_request = bool(re.search(
+            r"\b(fix|repair|correct|implement|add|update|change|refactor|create|remove|"
+            r"perbaiki|ubah|tambah|buat|hapus|implementasikan)\b",
+            lowered,
+        ))
+        if analysis_request and not modification_request:
+            role = "software_architect"
+        elif any(term in lowered for term in ("stock", "forex", "prediction", "forecast",
+                                               "model", "training", "machine learning")):
+            role = "ml_engineer"
+        elif any(term in lowered for term in ("data pipeline", "dataset", "schema", "migration")):
+            role = "data_engineer"
+        else:
+            role = "python_developer"
+        title = " ".join(objective.split())[:72] or "Execute requested task"
+        return Task(
+            title=title,
+            description=("User objective preserved verbatim. Keep scope and restrictions exactly as requested.\n"
+                         + objective),
+            role=role,
+            dependencies=[],
+        )
 
     @staticmethod
     def _parse_tasks(response: dict) -> list[Task]:

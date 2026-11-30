@@ -55,6 +55,21 @@ def test_read_permission_can_be_disabled(tmp_path):
     assert not result.ok
 
 
+def test_missing_basename_read_suggests_exact_nested_paths_without_contents(tmp_path):
+    root = tmp_path / "repo"
+    nested = root / "src" / "trading_engine" / "models"
+    nested.mkdir(parents=True)
+    (nested / "registry.py").write_text("private-test-marker", encoding="utf-8")
+    tools = WorkspaceTools(root, WorkforceConfig())
+
+    result = tools.dispatch("read_file", {"path": "ModelRegistry.py"})
+
+    assert not result.ok
+    assert "src/trading_engine/models/registry.py" in result.output
+    assert "Retry read_file using one exact path" in result.output
+    assert "private-test-marker" not in result.output
+
+
 def test_sandbox_workspace_atomic_exchange_refreshes_safe_root_identity(tmp_path):
     import os
 

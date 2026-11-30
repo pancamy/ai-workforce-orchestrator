@@ -4,7 +4,7 @@ import json
 import re
 from collections.abc import Callable
 from itertools import count
-from typing import Any
+from typing import Any, ClassVar
 
 from workforce.database import Database
 from workforce.employees import EMPLOYEES, Employee
@@ -46,6 +46,8 @@ def _tool_contracts(employee: Employee, database: Database | None,
     "git_diff": '{"staged": boolean}',
     "git_commit": '{"message": string, single-line commit message}',
     "message": '{"recipient": string, employee ID; "content": string; "kind": string}',
+    "run_command": '{"argv": [string, ...], 1-64 arguments; runs without a shell in the linked worktree}',
+    "search_code": '{"query": optional literal string, "path": relative directory (default .); without query returns bounded exact file paths}',
     }
     tool_names = available_tools if available_tools is not None else employee.tools
     available = [f"{name}: {contracts[name]}" for name in tool_names if name in contracts]
@@ -58,6 +60,10 @@ def _tool_contracts(employee: Employee, database: Database | None,
 
 
 class EmployeeAgent:
+    _DIRECT_COMMAND_ROLES: ClassVar[set[str]] = {
+        "python_developer", "data_engineer", "ml_engineer", "qa_engineer", "devops_engineer",
+    }
+
     def __init__(self, employee: Employee, model: ModelProvider, tools: WorkspaceTools, max_steps: int,
                  database: Database | None = None,
                  progress_callback: Callable[[dict[str, Any]], None] | None = None):
@@ -67,6 +73,8 @@ class EmployeeAgent:
         self.max_steps = max_steps
         self.database = database
         self.progress_callback = progress_callback
+        self.direct_terminal = (vars(tools).get("direct_executor") is not None
+                    and employee.id in self._DIRECT_COMMAND_ROLES)
 
     def _notify_progress(self, event: str, **details: Any) -> None:
         if self.progress_callback is not None:
@@ -74,6 +82,10 @@ class EmployeeAgent:
 
     @staticmethod
     def _progress_arguments(tool: str, arguments: dict) -> dict:
+        if tool == "run_command":
+            argv = arguments.get("argv")
+            program = argv[0].rsplit("/", 1)[-1] if isinstance(argv, list) and argv else "unknown"
+            return {"program": program, "argument_count": max(0, len(argv) - 1) if isinstance(argv, list) else 0}
         if tool == "write_file":
             content = arguments.get("content")
             return {"path": arguments.get("path"),
@@ -89,6 +101,8 @@ class EmployeeAgent:
     def _progress_result(tool: str, arguments: dict, output: str, ok: bool) -> str:
         if tool == "read_file":
             return f"Read {len(output)} characters; file contents omitted from terminal log."
+        if tool == "run_command":
+            return f"Host command {'succeeded' if ok else 'failed'}; {len(output)} output characters hidden."
         if tool == "write_file":
             content = arguments.get("content")
             characters = len(content) if isinstance(content, str) else 0
@@ -177,7 +191,9 @@ class EmployeeAgent:
             if result := cancelled():
                 return result
             memory_tools = ("remember, share_knowledge" if self.database is not None else "")
-            available_tools = tuple(name for name in self.employee.tools if name not in temporarily_blocked_tools)
+            direct_tools = ("run_command", "search_code") if self.direct_terminal else ()
+            employee_tools = (*self.employee.tools, *direct_tools)
+            available_tools = tuple(name for name in employee_tools if name not in temporarily_blocked_tools)
             allowed_tools = ", ".join(available_tools) + (f", {memory_tools}" if memory_tools else "")
             tool_contracts = _tool_contracts(self.employee, self.database, available_tools)
             observed_files = sorted({
@@ -209,6 +225,22 @@ class EmployeeAgent:
                 role_guidance = (
                     "Inspect only what is needed for this task, then report evidence with done; "
                     "do not repeat successful file reads or listings."
+                )
+            if self.direct_terminal:
+                role_guidance += (
+                    " DIRECT-WORKTREE WORKFLOW: this repository may be large and paths are case-sensitive. "
+                    "Do not guess module paths from class names. Use search_code with query set to an exact "
+                    "symbol or filename fragment and path set to a likely directory; it returns real "
+                    "path:line matches. Without query it returns bounded exact paths under path. Root "
+                    "list_files is shallow in direct mode; never repeatedly list '.'. Then use "
+                    "an exact returned path with read_file. If you need a command, use argv only "
+                    "and an absolute executable path; never use shell or repeat a failed command. "
+                    "Run only focused test files requested by the user. "
+                    "For a task whose objective asks to implement, fix, repair, add, or change code, "
+                    "repository listing/search/reading is only reconnaissance: do not choose done until "
+                    "you have made a concrete source/test change with write_file or a bounded argv command, "
+                    "and then run the requested focused tests. If evidence shows a safe fix is impossible, "
+                    "explain the exact blocking verifier and return incomplete rather than claiming completion."
                 )
             def make_prompt(task_id: str, title: str, objective: str, project: str,
                             recent: str, memory: str, tools: str = allowed_tools,
@@ -280,9 +312,10 @@ class EmployeeAgent:
                                    actions=actions, files_changed=sorted(changed), tests=tests,
                                    status="completed" if summary else "incomplete")
             memory_action = isinstance(tool, str) and tool in {"remember", "share_knowledge"} and self.database is not None
-            permitted = (isinstance(tool, str) and tool in self.employee.tools and
+            permitted = (isinstance(tool, str) and tool in employee_tools and
                          tool not in temporarily_blocked_tools and
-                         tool in {"read_file", "list_files", "write_file", "run_tests", "git_status", "git_diff", "git_commit", "message"})
+                         tool in {"read_file", "list_files", "write_file", "run_tests", "git_status",
+                                  "git_diff", "git_commit", "message", "run_command", "search_code"})
             if not (memory_action or permitted):
                 history.append(f"Denied unapproved tool {str(tool)[:100]!r}")
                 output = ("Loop guard: this tool was temporarily disabled after returning identical evidence. "

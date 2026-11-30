@@ -46,8 +46,12 @@ def test_director_prompt_preserves_scope_and_explains_zero_based_dependencies():
 def test_director_prompt_does_not_replace_plan_validation(items):
     model = Mock(spec=["complete"])
     model.complete.return_value = json.dumps({"tasks": items})
-    with pytest.raises(ValueError):
-        Director(model).plan("Inspect only; do not modify")
+    director = Director(model)
+    tasks = director.plan("Inspect only; do not modify")
+    assert len(tasks) == 1
+    assert tasks[0].role == "software_architect"
+    assert "Inspect only; do not modify" in tasks[0].description
+    assert director.last_plan_fallback
 
 
 def test_director_still_accepts_five_valid_tasks():

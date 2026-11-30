@@ -223,6 +223,52 @@ def test_opt_in_publishes_verified_patch_to_new_source_branch_only(tmp_path):
     assert any(event["event"] == "source_branch_published" for event in events)
 
 
+def test_direct_worktree_mode_runs_task_on_host_linked_branch(tmp_path, monkeypatch):
+    from workforce.direct_executor import DirectHostExecutor
+
+    monkeypatch.setattr(DirectHostExecutor, "_project_python", lambda self: sys.executable)
+    repo = tmp_path / "direct-project"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    git(repo, "config", "user.name", "Workforce Test")
+    git(repo, "config", "user.email", "test@example.invalid")
+    (repo / "test_smoke.py").write_text(
+        "def test_smoke():\n    assert 1 + 1 == 2\n", encoding="utf-8")
+    git(repo, "add", "test_smoke.py")
+    git(repo, "commit", "-m", "initial")
+    original_head = git(repo, "rev-parse", "HEAD")
+
+    state = tmp_path / "state"
+    config = WorkforceConfig(project_path=repo, state_dir=state, allow_git=True,
+                             allow_write=True, allow_tests=True, sandbox_image=None)
+    database = Database(state / "workforce.sqlite3")
+    model = ScriptedModel()
+    graph = WorkforceGraph(Director(model), model, ProjectConnector(config), database,
+                           state / "worktrees", max_steps=3, max_revisions=1)
+    graph.direct_worktree = True
+    graph.direct_test_target = "test_smoke.py"
+
+    outcome = graph.invoke("Create a small status note")
+
+    task = database.list_tasks()[0]
+    assert task.status == "completed", (
+        f"{task.error}; model calls={model.calls}; "
+        f"messages={[message.content for message in database.messages(task.id)]}; "
+        f"events={[(event['kind'], event['details']) for event in database.recent_events(100)]}"
+    )
+    assert task.branch.startswith("workforce/")
+    assert outcome["results"][0]["status"] == "completed"
+    assert git(repo, "branch", "--show-current") == "main"
+    assert git(repo, "rev-parse", "HEAD") == original_head
+    assert git(repo, "status", "--porcelain") == ""
+    direct_workspace = next((state / "worktrees").glob("*/source"))
+    assert git(direct_workspace, "branch", "--show-current") == task.branch
+    assert (direct_workspace / "note.txt").read_text(encoding="utf-8") == "work complete\n"
+    assert not (repo / "note.txt").exists()
+    assert any(event["kind"] == "qa_result" and "1 passed" in event["details"]
+               for event in database.recent_events(100))
+
+
 def test_untrusted_review_string_never_approves_and_no_manual_qa_shortcut(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()

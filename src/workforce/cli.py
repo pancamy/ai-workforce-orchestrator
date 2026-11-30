@@ -173,6 +173,12 @@ def _render_progress(event: dict) -> None:
 
     if kind == "plan_started":
         console.print("\n[Planning] Director is preparing the task plan.", markup=False)
+    elif kind == "plan_fallback":
+        console.print(
+            "[Planning] Model plan format was invalid after retries; using one conservative task "
+            f"with the original objective. Validation error: {event.get('reason', '')}",
+            markup=False,
+        )
     elif kind == "plan_ready":
         console.print("\n[Plan] Proposed task breakdown:", markup=False)
         table = Table(show_header=True, header_style="bold")
@@ -271,6 +277,11 @@ def _render_progress(event: dict) -> None:
         console.print(f"[Publish] Branch was not created: {event.get('reason', '')}", markup=False)
     elif kind == "source_branch_not_published":
         console.print(f"[Publish] Not publishing: {event.get('reason', '')}", markup=False)
+    elif kind == "direct_worktree_ready":
+        console.print(f"[Direct] Linked worktree will start at {event.get('base_commit')}.", markup=False)
+        if event.get("source_changes_excluded"):
+            console.print("[Direct] Existing tracked edits in the active checkout are left untouched "
+                          "and are not included in this branch.", markup=False)
 
 
 @app.command()
@@ -281,13 +292,52 @@ def run(
         "--publish-branch",
         help="After all tasks pass QA and review, create a local branch in the configured source repository.",
     ),
+    direct_worktree: bool = typer.Option(
+        False,
+        "--direct-worktree",
+        help=("Use a linked worktree in the configured repository and run pytest/Git on the host. "
+              "Trusted repositories only; this is not sandboxed."),
+    ),
+    direct_timeout: int = typer.Option(
+        600,
+        "--direct-timeout",
+        min=1,
+        max=900,
+        help="Per-operation timeout in seconds for host Git/pytest/argv commands in direct mode.",
+    ),
+    direct_test_target: str | None = typer.Option(
+        None,
+        "--direct-test-target",
+        help="Relative pytest file/directory for automatic QA in direct mode; omit to run the full suite.",
+    ),
 ) -> None:
     config, db, model = services()
-    try:
-        isolation.require_isolated_execution(config.sandbox_image)
-    except PermissionError as exc:
-        console.print(f"[red]Cannot run: {exc}[/red]")
-        raise typer.Exit(1) from exc
+    if direct_worktree and publish_branch:
+        console.print("[red]Choose either --direct-worktree or --publish-branch, not both.[/red]")
+        raise typer.Exit(2)
+    if direct_test_target is not None and not direct_worktree:
+        console.print("[red]--direct-test-target is available only with --direct-worktree.[/red]")
+        raise typer.Exit(2)
+    if direct_worktree:
+        missing_permissions = [name for name, enabled in (
+            ("allow_write", config.allow_write), ("allow_git", config.allow_git),
+            ("allow_tests", config.allow_tests),
+        ) if not enabled]
+        if missing_permissions:
+            console.print("[red]Direct worktree mode requires explicit permissions: "
+                          f"{', '.join(missing_permissions)}[/red]")
+            raise typer.Exit(1)
+        console.print(
+            "[bold red]DIRECT HOST MODE:[/bold red] project code and pytest run with your user "
+            "privileges. No Docker isolation; use only a repository you trust.",
+            markup=False,
+        )
+    else:
+        try:
+            isolation.require_isolated_execution(config.sandbox_image)
+        except PermissionError as exc:
+            console.print(f"[red]Cannot run: {exc}[/red]")
+            raise typer.Exit(1) from exc
     require_project(config)
     ready, detail = model.available()
     if not ready:
@@ -315,6 +365,9 @@ def run(
                                config.state_dir / "worktrees", config.max_agent_steps, config.max_revisions,
                                _render_progress)
         graph.publish_to_source = publish_branch
+        graph.direct_worktree = direct_worktree
+        graph.direct_timeout_seconds = direct_timeout
+        graph.direct_test_target = direct_test_target
         graph.run_id = run_state.id
         if db.cancellation_requested(run_state.id):
             terminal_status = WorkflowStatus.CANCELLED

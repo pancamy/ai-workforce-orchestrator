@@ -361,6 +361,48 @@ def test_publish_branch_flag_is_explicit_and_forwarded_to_graph(setup_cli, monke
     assert observed[-1].publish_to_source is True
 
 
+def test_direct_worktree_requires_existing_permissions_and_is_forwarded(setup_cli, monkeypatch):
+    runner, config, path = setup_cli
+    blocked = runner.invoke(cli.app, ["run", "objective", "--direct-worktree"])
+    assert blocked.exit_code == 1
+    assert "allow_write, allow_git, allow_tests" in " ".join(blocked.output.split())
+    assert Database(path).latest_run() is None
+
+    config.allow_write = True
+    config.allow_git = True
+    config.allow_tests = True
+    observed = []
+
+    class Graph:
+        def __init__(self, *args):
+            self.direct_worktree = False
+            self.publish_to_source = False
+            observed.append(self)
+
+        def invoke(self, objective):
+            return {"results": [{"status": "completed"}], "report": "verified"}
+
+    monkeypatch.setattr(cli, "WorkforceGraph", Graph)
+    result = runner.invoke(cli.app, ["run", "objective", "--direct-worktree"])
+    assert result.exit_code == 0, result.output
+    assert "DIRECT HOST MODE" in result.output
+    assert observed[-1].direct_worktree is True
+
+    incompatible = runner.invoke(
+        cli.app,
+        ["run", "objective", "--direct-worktree", "--publish-branch"],
+    )
+    assert incompatible.exit_code == 2
+    assert "not both" in incompatible.output
+
+    invalid_test_scope = runner.invoke(
+        cli.app,
+        ["run", "objective", "--direct-test-target", "tests/test_one.py"],
+    )
+    assert invalid_test_scope.exit_code == 2
+    assert "only with --direct-worktree" in invalid_test_scope.output
+
+
 def test_missing_graph_results_must_not_claim_completion(setup_cli, monkeypatch):
     # Mocked graph tests bookkeeping, not isolation or acceptance of a real run.
     runner, _, path = setup_cli

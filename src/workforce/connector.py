@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from workforce.config import WorkforceConfig
+from workforce.direct_executor import DirectHostExecutor
 from workforce.sandbox_workspace import SandboxWorkspace
 from workforce.tools import WorkspaceTools
 
@@ -21,8 +22,18 @@ class ProjectConnector:
         if not self.repository.is_dir() or not (self.repository / ".git").exists():
             raise ValueError("Configured project_path must be a Git repository")
 
-    def tools_for(self, authorized_worktree: Path, *, sandbox: SandboxWorkspace | None = None) -> WorkspaceTools:
+    def tools_for(
+        self,
+        authorized_worktree: Path,
+        *,
+        sandbox: SandboxWorkspace | None = None,
+        direct_executor: DirectHostExecutor | None = None,
+    ) -> WorkspaceTools:
         root = authorized_worktree.resolve(strict=True)
         if root == self.repository or self.worktree_root not in root.parents:
-            raise PermissionError("Agents may access only private task snapshots inside the configured worktree root")
-        return WorkspaceTools(root, self.config, sandbox=sandbox or self.sandbox)
+            raise PermissionError("Agents may access only Workforce task worktrees inside the configured worktree root")
+        if sandbox is not None and direct_executor is not None:
+            raise ValueError("A task worktree cannot use sandbox and direct host execution simultaneously")
+        selected_sandbox = sandbox if sandbox is not None else (None if direct_executor else self.sandbox)
+        return WorkspaceTools(root, self.config, sandbox=selected_sandbox,
+                              direct_executor=direct_executor)

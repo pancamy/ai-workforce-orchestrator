@@ -9,6 +9,7 @@ from workforce import isolation
 from workforce.agent import EmployeeAgent
 from workforce.connector import ProjectConnector
 from workforce.database import Database
+from workforce.direct_executor import DirectGitWorktrees
 from workforce.director import Director
 from workforce.employees import EMPLOYEES
 from workforce.git_worktree import GitWorktrees
@@ -44,6 +45,10 @@ class WorkforceGraph:
         self.progress_callback = progress_callback
         self.run_id: str | None = None
         self.publish_to_source = False
+        self.direct_worktree = False
+        self.direct_timeout_seconds = 600
+        self.direct_test_target: str | None = None
+        self._direct_worktrees: DirectGitWorktrees | None = None
         self.source_head: str | None = None
         self._tasks: list[Task] = []
         graph = StateGraph(WorkflowState)
@@ -65,11 +70,26 @@ class WorkforceGraph:
             self.progress_callback({"event": event, **details})
 
     def invoke(self, objective: str) -> dict:
-        image = getattr(getattr(self.connector, "config", None), "sandbox_image", None)
-        isolation.require_isolated_execution(image)
-        if self.connector.sandbox is None:
-            raise PermissionError("A configured sandbox runtime is required before workflow planning")
-        self.connector.sandbox.verify_runtime()
+        if self.direct_worktree:
+            if self.publish_to_source:
+                raise ValueError("Direct worktree mode cannot be combined with source branch publishing")
+            self._direct_worktrees = DirectGitWorktrees(
+                self.connector.repository,
+                self.worktree_root,
+                timeout=self.direct_timeout_seconds,
+            )
+            self._direct_worktrees.preflight()
+            self._notify_progress(
+                "direct_worktree_ready",
+                base_commit=self._direct_worktrees.base_commit,
+                source_changes_excluded=self._direct_worktrees.source_changes_present,
+            )
+        else:
+            image = getattr(getattr(self.connector, "config", None), "sandbox_image", None)
+            isolation.require_isolated_execution(image)
+            if self.connector.sandbox is None:
+                raise PermissionError("A configured sandbox runtime is required before workflow planning")
+            self.connector.sandbox.verify_runtime()
         self.source_head = None
         if self.publish_to_source:
             self.source_head = ProjectBranchPublisher(self.connector.repository).capture_clean_head()
@@ -95,12 +115,15 @@ class WorkforceGraph:
     def _plan(self, state: WorkflowState) -> dict:
         self._check_cancelled()
         self._notify_progress("plan_started", objective=state["objective"])
-        tasks = self.director.plan(state["objective"])
+        tasks = self.director.plan(state["objective"], single_task=self.direct_worktree)
         self._check_cancelled()
         self._tasks = tasks
         for task in tasks:
             self.database.save_task(task)
         self.database.event("plan_created", {"task_ids": [task.id for task in tasks]})
+        fallback_reason = getattr(self.director, "last_plan_fallback", None)
+        if fallback_reason:
+            self._notify_progress("plan_fallback", reason=str(fallback_reason), task_count=len(tasks))
         self._notify_progress("plan_ready", tasks=[{
             "title": task.title,
             "description": task.description,
@@ -110,7 +133,8 @@ class WorkforceGraph:
         return {"tasks": tasks}
 
     def _execute(self, state: WorkflowState) -> dict:
-        isolation.require_isolated_execution(self.connector.config.sandbox_image)
+        if not self.direct_worktree:
+            isolation.require_isolated_execution(self.connector.config.sandbox_image)
         results: list[dict] = []
         total_tasks = len(state["tasks"])
         if not self.connector.config.allow_git:
@@ -124,14 +148,19 @@ class WorkforceGraph:
                 results.append({"task_id": task.id, "status": "blocked", "summary": task.error})
             return {"results": results}
 
-        worktrees = GitWorktrees(
+        worktrees = self._direct_worktrees if self.direct_worktree else GitWorktrees(
             self.connector.repository,
             self.worktree_root,
             self.connector.config.sandbox_image,
             timeout=self.connector.config.command_timeout_seconds,
         )
+        if worktrees is None:
+            raise RuntimeError("Selected linked-worktree backend was not initialized")
         try:
-            worktrees.initialize(expected_source_head=self.source_head)
+            if self.direct_worktree:
+                worktrees.initialize()
+            else:
+                worktrees.initialize(expected_source_head=self.source_head)
         except Exception as exc:  # noqa: BLE001 - sandbox setup failure must stop execution
             for task_index, task in enumerate(state["tasks"], start=1):
                 task.status = TaskStatus.FAILED
@@ -143,7 +172,7 @@ class WorkforceGraph:
                 results.append({"task_id": task.id, "status": "failed", "summary": task.error})
             return {"results": results}
 
-        previous_branch = "main"
+        previous_branch = getattr(worktrees, "default_branch", "main") or "main"
         for task_index, task in enumerate(state["tasks"], start=1):
             self._check_cancelled()
             dependencies = [self.database.get_task(dep) for dep in task.dependencies]
@@ -161,7 +190,11 @@ class WorkforceGraph:
 
             try:
                 worktree, branch = worktrees.create(task.id, previous_branch)
-                tools = self.connector.tools_for(worktree, sandbox=worktrees.sandbox)
+                tools = self.connector.tools_for(
+                    worktree,
+                    sandbox=worktrees.sandbox,
+                    direct_executor=getattr(worktrees, "executor", None),
+                )
                 base_result = tools.sandbox_operation("git_head")
                 if not base_result.ok or not base_result.output.strip():
                     raise RuntimeError(f"Could not read sandbox base commit: {base_result.output}")
@@ -247,7 +280,10 @@ class WorkforceGraph:
                 if analysis_only and before_head.ok and before_status.ok:
                     qa = ToolResult(ok=True, output="QA not applicable: analysis-only task made no changes.")
                 elif before_head.ok and before_status.ok:
-                    qa = tools.dispatch("run_tests", {})
+                    qa = tools.dispatch(
+                        "run_tests",
+                        {"path": self.direct_test_target or "."} if self.direct_worktree else {},
+                    )
                     self._check_cancelled()
                     after_head = tools.sandbox_operation("git_head")
                     after_status = tools.sandbox_operation("git_status")
