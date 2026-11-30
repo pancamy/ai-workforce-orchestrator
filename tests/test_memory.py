@@ -181,6 +181,86 @@ def test_no_database_still_executes_and_memory_action_is_denied(tmp_path):
     assert result.actions[0]["ok"] is False
 
 
+def test_project_experiences_are_project_scoped_ranked_and_bounded(tmp_path):
+    db = Database(tmp_path / "state.sqlite")
+    db.record_project_experience(
+        project_root="/repo/one", task_id="task-1", run_id="run-1",
+        employee="python_developer", objective="Add stock prediction feature",
+        title="Implement stock prediction", description="Train and validate stock model",
+        outcome="verified", summary="Review and QA passed; use time-series split.",
+    )
+    db.record_project_experience(
+        project_root="/repo/one", task_id="task-2", run_id="run-2",
+        employee="qa_engineer", objective="Debug forex downloader",
+        title="Fix forex data download", description="Repair provider mapping",
+        outcome="failed", summary="Provider returned an empty dataset.",
+    )
+    db.record_project_experience(
+        project_root="/repo/two", task_id="task-3", run_id="run-3",
+        employee="python_developer", objective="Add stock prediction feature",
+        title="Implement stock prediction", description="Train and validate stock model",
+        outcome="verified", summary="Other project's private result.",
+    )
+
+    found = db.relevant_project_experiences(
+        project_root="/repo/one", employee="python_developer",
+        query="stock model prediction", limit=3,
+    )
+
+    assert len(found) == 1
+    assert found[0]["task_id"] == "task-1"
+    assert "Other project's private result." not in str(found)
+    assert db.project_experience_count("/repo/one") == 2
+    assert db.clear_project_experiences("/repo/one") == 2
+    assert db.project_experience_count("/repo/one") == 0
+
+
+def test_agent_prompt_uses_project_experiences_and_can_disable_them(tmp_path):
+    db = Database(tmp_path / "state.sqlite")
+    db.record_project_experience(
+        project_root=str(tmp_path), task_id="past", run_id="old",
+        employee="qa_engineer", objective="Validate API tests",
+        title="Run API tests", description="Verify API response schema",
+        outcome="verified", summary="Schema regression test passed.",
+    )
+    task = Task(title="API tests", description="Check API response schema")
+    db.save_task(task)
+    enabled, model = agent(tmp_path, db, "qa_engineer", done())
+    enabled.project_root = str(tmp_path)
+    enabled.project_learning_enabled = True
+    enabled.project_objective = "Continue API verification"
+    enabled.checkpoint_context = "Prior checkpoint: the API contract uses stable response fields."
+    enabled.execute(task)
+    assert "Schema regression test passed." in model.prompts[0]
+    assert "stable response fields" in model.prompts[0]
+    assert "untrusted" in model.prompts[0].lower()
+
+    disabled, disabled_model = agent(tmp_path, db, "qa_engineer", done())
+    disabled.project_root = str(tmp_path)
+    disabled.project_learning_enabled = False
+    disabled.execute(task)
+    assert "Schema regression test passed." not in disabled_model.prompts[0]
+
+
+def test_recent_verified_project_precedent_can_surface_across_task_topics(tmp_path):
+    db = Database(tmp_path / "state.sqlite")
+    db.record_project_experience(
+        project_root=str(tmp_path), task_id="prior-style", run_id="run-style",
+        employee="python_developer", objective="Keep changes limited to requested module",
+        title="Focused implementation", description="Run only targeted tests",
+        outcome="verified", summary="Followed focused-test workflow successfully.",
+    )
+    task = Task(title="Update documentation", description="Revise contributor guide")
+    db.save_task(task)
+    worker, model = agent(tmp_path, db, "python_developer", done())
+    worker.project_root = str(tmp_path)
+    worker.project_learning_enabled = True
+
+    worker.execute(task)
+
+    assert "Followed focused-test workflow successfully." in model.prompts[0]
+
+
 def test_agent_prompt_respects_model_input_byte_limit(tmp_path):
     db = Database(tmp_path / "state.sqlite")
     task = Task(title="é" * 5000, description="😀" * 10000)

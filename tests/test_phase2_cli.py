@@ -1,3 +1,5 @@
+import json
+import stat
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
@@ -431,11 +433,12 @@ def test_direct_checkout_flag_is_forwarded_to_graph(setup_cli, monkeypatch):
 
 
 def test_repository_checkpoint_list_and_resume_context(setup_cli, monkeypatch):
-    runner, config, _ = setup_cli
+    runner, config, db_path = setup_cli
+    database = Database(db_path)
     config.allow_write = True
     config.allow_git = True
     config.allow_tests = True
-    checkpoint_id = RepositoryCheckpoints(config.project_path).create({
+    checkpoint_id = RepositoryCheckpoints(config.project_path, database).create({
         "run_id": "old-run",
         "status": "completed",
         "branch": "main",
@@ -474,15 +477,114 @@ def test_repository_checkpoint_list_and_resume_context(setup_cli, monkeypatch):
     assert "Previous context" in observed[-1].resume_context
 
 
+def test_learning_status_and_forget_are_project_scoped(setup_cli):
+    runner, config, db_path = setup_cli
+    config.project_learning_enabled = True
+    database = Database(db_path)
+    database.record_project_experience(
+        project_root=str(config.project_path.resolve()), task_id="task-memory", run_id="run-memory",
+        employee="python_developer", objective="Improve test coverage", title="Add tests",
+        description="Add regression tests", outcome="verified", summary="Tests passed",
+    )
+    database.save_model_training_example(
+        project_root=str(config.project_path.resolve()), task_id="verified-patch", run_id="run-memory",
+        prompt="Update test", completion="test diff", review_approved=True, qa_passed=True,
+    )
+    store = RepositoryCheckpoints(config.project_path, database)
+    checkpoint_id = store.create({"status": "completed", "objective": "recent task",
+                                  "continuation_context": "private context"})
+
+    status = runner.invoke(cli.app, ["learning", "status"])
+    assert status.exit_code == 0, status.output
+    assert "enabled" in status.output and "1" in status.output
+    assert "Verified model-training examples: 1" in status.output
+
+    forgotten = runner.invoke(cli.app, ["learning", "forget"])
+    assert forgotten.exit_code == 0, forgotten.output
+    assert "1 learned examples" in forgotten.output
+    assert "1 training examples" in forgotten.output
+    assert database.project_experience_count(str(config.project_path.resolve())) == 0
+    assert database.model_training_example_count(str(config.project_path.resolve())) == 0
+    assert database.latest_repository_checkpoint(str(config.project_path.resolve())) is None
+    assert store.list() == []
+    assert checkpoint_id not in forgotten.output
+
+
+def test_manual_learning_imports_checkpoint_tasks_as_references(setup_cli):
+    runner, config, db_path = setup_cli
+    database = Database(db_path)
+    checkpoint_id = RepositoryCheckpoints(config.project_path, database).create({
+        "run_id": "past-run", "status": "completed", "branch": "main", "head": "c" * 40,
+        "objective": "Add a stock prediction test",
+        "continuation_context": "Previous context is not itself model training.",
+        "tasks": [{
+            "task_id": "past-task", "title": "Test stock predictions",
+            "description": "Validate next-day stock forecast output.",
+            "role": "qa_engineer", "status": "completed",
+            "result": "Review approved and targeted tests passed.",
+        }],
+    })
+
+    result = runner.invoke(cli.app, ["learning", "train", checkpoint_id])
+
+    assert result.exit_code == 0, result.output
+    assert "Imported 1 task examples" in result.output
+    assert "weights were not modified" in result.output
+    examples = database.relevant_project_experiences(
+        project_root=str(config.project_path.resolve()), employee="qa_engineer",
+        query="stock prediction forecast", limit=1,
+    )
+    assert examples[0]["outcome"] == "verified"
+    assert examples[0]["description"] == "Validate next-day stock forecast output."
+
+
+def test_model_training_export_requires_verified_examples_and_writes_private_splits(setup_cli):
+    runner, config, db_path = setup_cli
+    database = Database(db_path)
+    project_root = str(config.project_path.resolve())
+    for index in range(5):
+        database.save_model_training_example(
+            project_root=project_root, task_id=f"verified-{index}", run_id=f"run-{index}",
+            prompt=f"Implement verified change {index}", completion=f"diff {index}",
+            review_approved=True, qa_passed=True,
+        )
+
+    result = runner.invoke(cli.app, ["model-training", "export", "--min-examples", "5"])
+
+    assert result.exit_code == 0, result.output
+    train_path = config.project_path / ".workforce" / "training" / "train.jsonl"
+    valid_path = config.project_path / ".workforce" / "training" / "valid.jsonl"
+    train_records = [json.loads(line) for line in train_path.read_text(encoding="utf-8").splitlines()]
+    valid_records = [json.loads(line) for line in valid_path.read_text(encoding="utf-8").splitlines()]
+    assert len(train_records) == 4 and len(valid_records) == 1
+    assert train_records[0]["messages"][0]["role"] == "user"
+    assert train_records[0]["messages"][1]["role"] == "assistant"
+    assert stat.S_IMODE(train_path.stat().st_mode) == 0o600
+    ignored = subprocess.run(["git", "-C", str(config.project_path), "check-ignore", "-q",
+                              ".workforce/training/train.jsonl"], check=False)
+    assert ignored.returncode == 0
+
+
+def test_model_training_export_fails_below_minimum(setup_cli):
+    runner, _, _ = setup_cli
+    result = runner.invoke(cli.app, ["model-training", "export"])
+
+    assert result.exit_code == 1
+    assert "Not enough verified examples" in result.output
+
+
 def test_run_automatically_uses_latest_project_context(setup_cli, monkeypatch):
-    runner, config, _ = setup_cli
-    checkpoint_id = RepositoryCheckpoints(config.project_path).create({
+    runner, config, db_path = setup_cli
+    config.project_learning_enabled = True
+    database = Database(db_path)
+    checkpoint_id = RepositoryCheckpoints(config.project_path, database).create({
         "status": "completed",
         "branch": "main",
         "head": "a" * 40,
-        "objective": "previous task",
+        "objective": "Fix testing.md with previous command flags",
         "continuation_context": "The last task established the API contract.",
-        "tasks": [],
+        "tasks": [{"title": "Update testing.md", "role": "python_developer",
+               "status": "completed", "result": "The prior API contract was documented."}],
     })
     observed = []
 
@@ -498,13 +600,41 @@ def test_run_automatically_uses_latest_project_context(setup_cli, monkeypatch):
 
     assert result.exit_code == 0, result.output
     assert checkpoint_id in result.output
-    assert "The last task established the API contract." in observed[-1].resume_context
+    assert "The prior API contract was documented." in observed[-1].resume_context
+    assert "Fix testing.md" not in observed[-1].resume_context
     assert getattr(observed[-1], "resume_checkpoint", None) is None
 
 
+def test_latest_checkpoint_is_loaded_even_when_auto_training_is_disabled(setup_cli, monkeypatch):
+    runner, config, db_path = setup_cli
+    config.project_learning_enabled = False
+    database = Database(db_path)
+    checkpoint_id = RepositoryCheckpoints(config.project_path, database).create({
+        "status": "completed", "branch": "main", "head": "b" * 40,
+        "objective": "Update testing.md", "continuation_context": "prior checkpoint context",
+        "tasks": [{"title": "Update testing.md", "role": "python_developer",
+               "status": "completed", "result": "Historical docs example passed review."}],
+    })
+    observed = []
+
+    class Graph:
+        def __init__(self, *args):
+            observed.append(self)
+
+        def invoke(self, objective):
+            return {"results": [{"status": "completed"}], "report": "done"}
+
+    monkeypatch.setattr(cli, "WorkforceGraph", Graph)
+    result = runner.invoke(cli.app, ["run", "fresh task"])
+
+    assert result.exit_code == 0, result.output
+    assert checkpoint_id in result.output
+    assert "Historical docs example passed review." in observed[-1].resume_context
+
+
 def test_checkpoint_resume_requires_direct_checkout(setup_cli):
-    runner, config, _ = setup_cli
-    checkpoint_id = RepositoryCheckpoints(config.project_path).create({
+    runner, config, db_path = setup_cli
+    checkpoint_id = RepositoryCheckpoints(config.project_path, Database(db_path)).create({
         "status": "completed", "branch": "main", "head": "b" * 40,
         "objective": "prior", "continuation_context": "prior context", "tasks": [],
     })

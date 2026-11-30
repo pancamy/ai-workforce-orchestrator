@@ -299,6 +299,7 @@ def test_direct_checkout_mode_runs_in_configured_repository_and_branches_in_plac
                            state / "worktrees", max_steps=3, max_revisions=1)
     graph.direct_checkout = True
     graph.direct_test_target = "test_smoke.py"
+    graph.project_learning_enabled = True
 
     outcome = graph.invoke("Create a small status note")
 
@@ -320,10 +321,20 @@ def test_direct_checkout_mode_runs_in_configured_repository_and_branches_in_plac
     checkpoint_id = outcome["repository_checkpoint_id"]
     from workforce.checkpoints import RepositoryCheckpoints
 
-    checkpoint = RepositoryCheckpoints(repo).load(checkpoint_id)
+    checkpoint = RepositoryCheckpoints(repo, database).load(checkpoint_id)
     assert checkpoint["branch"] == task.branch
     assert checkpoint["head"] == git(repo, "rev-parse", "HEAD")
     assert "Create a small status note" in checkpoint["continuation_context"]
+    assert database.project_experience_count(str(repo.resolve())) == 1
+    learned = database.relevant_project_experiences(
+        project_root=str(repo.resolve()), employee="python_developer",
+        query="Create small status note", limit=1,
+    )
+    assert learned[0]["outcome"] == "verified"
+    training_examples = database.model_training_examples(str(repo.resolve()))
+    assert len(training_examples) == 1
+    assert training_examples[0]["review_approved"] == 1
+    assert training_examples[0]["qa_passed"] == 1
     assert "Repository checkpoint: " + checkpoint_id in outcome["report"]
 
 
@@ -386,6 +397,48 @@ def test_employee_exception_persists_failed_status(tmp_path):
     assert task.status == "failed"
     assert "inference unavailable" in task.error
     assert not database.pending_approvals()
+    from workforce.checkpoints import RepositoryCheckpoints
+
+    checkpoint = RepositoryCheckpoints(repo, database).latest()
+    assert checkpoint is not None
+    assert checkpoint["status"] == "partial"
+    assert "inference unavailable" in checkpoint["continuation_context"]
+
+
+def test_planner_receives_new_objective_without_checkpoint_task_text(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    git(repo, "config", "user.name", "Workforce Test")
+    git(repo, "config", "user.email", "test@example.invalid")
+    (repo / "initial.txt").write_text("initial")
+    git(repo, "add", "initial.txt")
+    git(repo, "commit", "-m", "initial")
+    state = tmp_path / "state"
+    config = WorkforceConfig(project_path=repo, state_dir=state, sandbox_image=TEST_IMAGE)
+    database = Database(state / "workforce.sqlite3")
+
+    class Planner:
+        last_plan_fallback = None
+
+        def __init__(self):
+            self.received = None
+
+        def plan(self, objective, *, single_task=False):
+            self.received = objective
+            from workforce.schemas import Task
+            return [Task(title="Study project", description=objective, role="software_architect")]
+
+    planner = Planner()
+    graph = WorkforceGraph(planner, ScriptedModel(), ProjectConnector(config), database,
+                           state / "worktrees", max_steps=1, max_revisions=0)
+    graph.resume_context = "Historical docs task: Update testing.md and change command flags."
+    current_objective = "Study the StockPrediction structure without changing files."
+
+    graph._plan({"objective": current_objective})
+
+    assert planner.received == current_objective
+    assert "testing.md" not in planner.received
 
 
 def test_workflow_cancellation_after_model_response_blocks_write(tmp_path):

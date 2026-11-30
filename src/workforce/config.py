@@ -79,6 +79,7 @@ class WorkforceConfig(ModelLimits):
     model_config = ConfigDict(extra="forbid")
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "qwen2.5-coder:3b"
+    database_url: str = "postgresql://workforce:workforce-local@127.0.0.1:54329/workforce"
     project_path: Path | None = None
     sandbox_image: str | None = None
     state_dir: Path = Path.home() / ".local" / "state" / "local-ai-workforce"
@@ -94,6 +95,7 @@ class WorkforceConfig(ModelLimits):
     allow_write: bool = False
     allow_git: bool = False
     allow_tests: bool = False
+    project_learning_enabled: bool = False
 
     @field_validator("ollama_base_url")
     @classmethod
@@ -118,8 +120,11 @@ class WorkforceConfig(ModelLimits):
         env_map = {
             "WORKFORCE_OLLAMA_BASE_URL": "ollama_base_url",
             "WORKFORCE_OLLAMA_MODEL": "ollama_model",
+            "WORKFORCE_DATABASE_URL": "database_url",
             "WORKFORCE_PROJECT_PATH": "project_path",
             "WORKFORCE_SANDBOX_IMAGE": "sandbox_image",
+            "WORKFORCE_PROJECT_LEARNING_ENABLED": "project_learning_enabled",
+            "WORKFORCE_AUTO_TRAIN": "project_learning_enabled",
             "WORKFORCE_MAX_CONCURRENCY": "max_concurrency",
             "WORKFORCE_MAX_AGENT_STEPS": "max_agent_steps",
             "WORKFORCE_MAX_REVISIONS": "max_revisions",
@@ -143,6 +148,13 @@ class WorkforceConfig(ModelLimits):
         for env, key in env_map.items():
             if env in os.environ:
                 values[key] = os.environ[env]
+        learning_value = values.get("project_learning_enabled")
+        if isinstance(learning_value, str):
+            normalized = learning_value.strip().casefold()
+            if normalized in {"enabled", "yes", "true", "1"}:
+                values["project_learning_enabled"] = True
+            elif normalized in {"disabled", "no", "false", "0"}:
+                values["project_learning_enabled"] = False
         for key in ("max_concurrency", "max_agent_steps", "max_revisions"):
             if key in values:
                 values[key] = int(values[key])
@@ -154,6 +166,9 @@ class WorkforceConfig(ModelLimits):
         config_path = path or Path.home() / ".config" / "local-ai-workforce" / "config.toml"
         config_path.parent.mkdir(parents=True, exist_ok=True)
         values = self.model_dump(mode="json")
+        # Connection URLs may contain credentials; keep them in environment files,
+        # not in the broadly shared user configuration file.
+        values.pop("database_url", None)
         lines = []
         for key, value in values.items():
             if value is None:

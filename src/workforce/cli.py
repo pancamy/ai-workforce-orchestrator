@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
+import uuid
 from contextlib import closing
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import typer
 from pydantic import TypeAdapter, ValidationError
@@ -31,7 +34,16 @@ console = Console()
 
 def services() -> tuple[WorkforceConfig, Database, OllamaProvider]:
     config = WorkforceConfig.load()
-    return config, Database(config.state_dir / "workforce.sqlite3"), OllamaProvider(
+    try:
+        database = Database(config.database_url, legacy_sqlite_path=config.state_dir / "workforce.sqlite3")
+    except Exception as exc:
+        console.print(
+            "[red]PostgreSQL is unavailable or its schema could not initialize. Start it with "
+            "`docker compose up -d postgres` and check WORKFORCE_DATABASE_URL "
+            f"({type(exc).__name__}).[/red]"
+        )
+        raise typer.Exit(1) from exc
+    return config, database, OllamaProvider(
         config.ollama_base_url, config.ollama_model,
         context_tokens=config.ollama_context_tokens, output_tokens=config.ollama_output_tokens,
         max_input_bytes=config.ollama_max_input_bytes, max_output_bytes=config.ollama_max_output_bytes,
@@ -66,7 +78,7 @@ def start() -> None:
     ready, detail = model.available()
     sandbox_ready, sandbox_detail = sandbox_runtime_status(config.sandbox_image)
     console.print(Panel(
-        f"Local AI Workforce {__version__}\nState: {db.path}\nModel: {detail}\n"
+        f"Local AI Workforce {__version__}\nState: {db.display_target}\nModel: {detail}\n"
         f"Sandbox: {sandbox_detail}", title="Readiness"))
     if not ready or not sandbox_ready:
         raise typer.Exit(1)
@@ -122,7 +134,7 @@ def health() -> None:
     sandbox_ready, sandbox_detail = sandbox_runtime_status(cfg.sandbox_image)
     console.print(f"Model: {detail}")
     console.print(f"Sandbox image: {sandbox_detail}")
-    console.print(f"State database: {db.path}")
+    console.print(f"State database: {db.display_target}")
     console.print(f"Memory: {hardware.memory_bytes or 'unknown'} bytes; CPUs: {hardware.cpu_count or 'unknown'}")
     console.print(f"Configured concurrency: {cfg.max_concurrency}; actual workflow concurrency: 1")
     console.print("Sandbox isolation is defense in depth, not a security validation claim.")
@@ -380,7 +392,7 @@ def run(
     checkpoint_record = None
     if resume_checkpoint is not None:
         try:
-            checkpoint_record = RepositoryCheckpoints(project).load(resume_checkpoint)
+            checkpoint_record = RepositoryCheckpoints(project, db).load(resume_checkpoint)
             if checkpoint_record.get("status") != "completed":
                 raise CheckpointError("Only completed-task checkpoints can be resumed safely")
         except CheckpointError as exc:
@@ -388,7 +400,7 @@ def run(
             raise typer.Exit(1) from exc
     else:
         try:
-            checkpoint_record = RepositoryCheckpoints(project).latest()
+            checkpoint_record = RepositoryCheckpoints(project, db).latest()
             if checkpoint_record is not None:
                 console.print(
                     f"Loaded recent project context from checkpoint "
@@ -427,10 +439,13 @@ def run(
         graph.direct_checkout = direct_checkout
         graph.direct_timeout_seconds = direct_timeout
         graph.direct_test_target = direct_test_target
+        graph.project_learning_enabled = config.project_learning_enabled
         if checkpoint_record is not None:
             if resume_checkpoint is not None:
                 graph.resume_checkpoint = checkpoint_record
-            graph.resume_context = str(checkpoint_record.get("continuation_context", ""))
+                graph.resume_context = str(checkpoint_record.get("continuation_context", ""))
+            else:
+                graph.resume_context = RepositoryCheckpoints.reference_context(checkpoint_record)
             console.print(
                 f"Using project context from checkpoint {checkpoint_record.get('checkpoint_id')}.",
                 markup=False,
@@ -477,7 +492,7 @@ def run(
 def _decide_task_approvals(db: Database, task_id: str, decision: str) -> None:
     """Atomically decide pending requests and update the task while no run is active."""
     with closing(db.connect()) as connection, connection:
-        connection.execute("BEGIN IMMEDIATE")
+        connection.lock_workflow_changes()
         if connection.execute("SELECT 1 FROM workflow_runs WHERE status='running'").fetchone():
             raise typer.BadParameter("Cannot decide approvals while a workflow run is active")
         task = connection.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()
@@ -536,10 +551,10 @@ def report() -> None:
 @app.command("checkpoints")
 def checkpoints(limit: int = typer.Option(20, min=1, max=100, help="Maximum checkpoints to show.")) -> None:
     """List repository-local direct-checkout conversation checkpoints."""
-    config, _, _ = services()
+    config, db, _ = services()
     project = require_project(config)
     try:
-        entries = RepositoryCheckpoints(project).list(limit=limit)
+        entries = RepositoryCheckpoints(project, db).list(limit=limit)
     except (CheckpointError, OSError, ValueError) as exc:
         console.print(f"[red]Cannot list checkpoints: {exc}[/red]")
         raise typer.Exit(1) from exc
@@ -562,17 +577,156 @@ def checkpoints(limit: int = typer.Option(20, min=1, max=100, help="Maximum chec
     console.print(table)
 
 
+@app.command("learning")
+def learning(
+    action: str = typer.Argument("status", help="Use 'status', 'train', or 'forget' for this project."),
+    checkpoint_id: str | None = typer.Argument(None, help="Optional checkpoint UUID for manual training."),
+) -> None:
+    """Show, manually learn from a checkpoint, or forget this project's learning data."""
+    config, db, _ = services()
+    project = require_project(config)
+    if action == "status":
+        count = db.project_experience_count(str(project.resolve()))
+        training_count = db.model_training_example_count(str(project.resolve()))
+        console.print(f"Project learning: {'enabled' if config.project_learning_enabled else 'disabled'}")
+        console.print(f"Stored project task examples: {count}")
+        console.print(f"Verified model-training examples: {training_count}")
+        try:
+            has_checkpoint = RepositoryCheckpoints(project, db).latest() is not None
+        except (CheckpointError, OSError, ValueError):
+            has_checkpoint = False
+        console.print(f"Recent checkpoint context: {'available' if has_checkpoint else 'none'}")
+        console.print("Examples contain objectives, task descriptions, and bounded result summaries; no diffs or source files.")
+        console.print("Automatic learning follows WORKFORCE_AUTO_TRAIN; task examples do not change model weights.")
+        return
+    if action == "train":
+        store = RepositoryCheckpoints(project, db)
+        try:
+            checkpoint = store.load(checkpoint_id) if checkpoint_id else store.latest()
+        except (CheckpointError, OSError, ValueError) as exc:
+            console.print(f"[red]Cannot use checkpoint for manual learning: {exc}[/red]")
+            raise typer.Exit(1) from exc
+        if checkpoint is None:
+            console.print("No project checkpoint is available to learn from.")
+            raise typer.Exit(1)
+        if checkpoint.get("status") != "completed":
+            console.print("Only completed checkpoints can be used as verified training references.")
+            raise typer.Exit(1)
+        objective = str(checkpoint.get("objective", ""))
+        imported = 0
+        for item in checkpoint.get("tasks", []):
+            if not isinstance(item, dict) or not item.get("task_id") or not item.get("title"):
+                continue
+            task_status = str(item.get("status", "unverified"))
+            outcome = "verified" if task_status == "completed" else (
+                "failed" if task_status in {"failed", "rejected"} else "unverified")
+            db.record_project_experience(
+                project_root=str(project.resolve()), task_id=str(item["task_id"]),
+                run_id=str(checkpoint.get("run_id") or "") or None,
+                employee=str(item.get("role", "project_context")), objective=objective,
+                title=str(item["title"]), description=str(item.get("description", item["title"])),
+                outcome=outcome, summary=str(item.get("result", "")),
+            )
+            imported += 1
+        console.print(f"Imported {imported} task examples from checkpoint {checkpoint['checkpoint_id']}.")
+        console.print("These become contextual references only; Ollama model weights were not modified.")
+        return
+    if action != "forget":
+        raise typer.BadParameter("Use `workforce learning status`, `workforce learning train [CHECKPOINT_ID]`, or `workforce learning forget`")
+    removed = db.clear_project_experiences(str(project.resolve()))
+    removed_training = db.clear_model_training_examples(str(project.resolve()))
+    try:
+        removed_checkpoints = RepositoryCheckpoints(project, db).clear()
+    except (CheckpointError, OSError, ValueError) as exc:
+        console.print(f"[red]Learned examples cleared ({removed}), but checkpoints could not be cleared: {exc}[/red]")
+        raise typer.Exit(1) from exc
+    console.print(f"Forgot {removed} learned examples, {removed_training} training examples, "
+                  f"{removed_checkpoints} SQLite checkpoints, and project checkpoint files.")
+
+
+@app.command("model-training")
+def model_training(
+    action: str = typer.Argument("status", help="Use 'status' or manually 'export' verified examples."),
+    min_examples: int = typer.Option(20, "--min-examples", min=1, max=1000,
+                                    help="Minimum verified examples required before export."),
+) -> None:
+    """Inspect or export reviewed/QA-passing code examples for a separate manual trainer."""
+    config, db, _ = services()
+    project = require_project(config)
+    project_root = str(project.resolve())
+    count = db.model_training_example_count(project_root)
+    if action == "status":
+        console.print(f"Verified fine-tuning examples: {count}")
+        console.print(f"Manual dataset export threshold: {min_examples}")
+        console.print("No model weights are trained or activated by this command.")
+        return
+    if action != "export":
+        raise typer.BadParameter("Use `workforce model-training status` or `workforce model-training export`")
+    required_examples = max(min_examples, 5)
+    if count < required_examples:
+        console.print(f"Not enough verified examples: {count}/{required_examples}.")
+        raise typer.Exit(1)
+    examples = db.model_training_examples(project_root, limit=1000)
+    RepositoryCheckpoints(project, db).latest()  # initializes private storage and the local Git exclusion
+    private_root = project / ".workforce"
+    output_dir = project / ".workforce" / "training"
+    private_root.mkdir(mode=0o700, exist_ok=True)
+    private_root_info = private_root.lstat()
+    if (not private_root.is_dir() or private_root.is_symlink()
+            or private_root_info.st_uid != os.geteuid()
+            or private_root_info.st_mode & 0o077):
+        raise typer.BadParameter("Project .workforce directory must be user-owned and mode 0700")
+    output_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory_info = output_dir.lstat()
+    if (not output_dir.is_dir() or output_dir.is_symlink()
+            or directory_info.st_uid != os.geteuid() or directory_info.st_mode & 0o077):
+        raise typer.BadParameter("Training export directory must be user-owned and mode 0700")
+    def write_jsonl(filename: str, selected: list[dict]) -> Path:
+        output_path = output_dir / filename
+        temporary_path = output_dir / f".{filename}.{uuid.uuid4()}.tmp"
+        descriptor = os.open(temporary_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                             | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                for example in selected:
+                    record = {"messages": [
+                        {"role": "user", "content": example["prompt"]},
+                        {"role": "assistant", "content": example["completion"]},
+                    ]}
+                    stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary_path, output_path)
+            os.chmod(output_path, 0o600)
+        except BaseException:
+            temporary_path.unlink(missing_ok=True)
+            raise
+        return output_path
+
+    split_index = max(1, int(len(examples) * 0.8))
+    train_path = write_jsonl("train.jsonl", examples[:split_index])
+    valid_path = write_jsonl("valid.jsonl", examples[split_index:])
+    console.print(f"Exported {split_index} train and {len(examples) - split_index} validation examples.")
+    console.print(f"Train: {train_path}\nValidation: {valid_path}", markup=False)
+    console.print("This prepares data only. Train a candidate separately, evaluate it, then explicitly promote it.")
+
+
 @app.command()
 def config(action: str = typer.Argument("show"), key: str | None = typer.Argument(None), value: str | None = typer.Argument(None)) -> None:
     """Show configuration, or set a field: workforce config set KEY VALUE."""
     cfg = WorkforceConfig.load()
     if action == "show":
         for field_name, field_value in cfg.model_dump(mode="json").items():
+            if field_name == "database_url":
+                parsed = urlsplit(str(field_value))
+                host = parsed.hostname or "localhost"
+                port = f":{parsed.port}" if parsed.port else ""
+                field_value = f"{parsed.scheme}://{host}{port}/{parsed.path.lstrip('/')} (credentials hidden)"
             console.print(f"{field_name} = {field_value}")
         return
     if action != "set" or key is None or value is None:
         raise typer.BadParameter("Use `workforce config` or `workforce config set KEY VALUE`")
-    allowed = set(WorkforceConfig.model_fields)
+    allowed = set(WorkforceConfig.model_fields) - {"database_url"}
     if key not in allowed:
         raise typer.BadParameter(f"Unknown config field. Allowed: {', '.join(sorted(allowed))}")
     current = cfg.model_dump()

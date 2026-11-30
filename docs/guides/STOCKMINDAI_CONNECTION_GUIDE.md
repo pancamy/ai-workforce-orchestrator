@@ -23,7 +23,7 @@ If any condition is missing, unverified, or revoked, stop. Do not bypass, mock, 
 
 These are instructions for a future operator, **not permission to act on StockMindAI**. All concrete paths and commands below refer only to a hypothetical disposable test repository, not StockMindAI. Do not run any repository inspection or workflow against StockMindAI before all three gates above pass.
 
-1. Work from the Workforce environment with the installed `workforce` CLI. Configuration is stored at `~/.config/local-ai-workforce/config.toml`; the default state directory is `~/.local/state/local-ai-workforce/`, including its SQLite database and task worktrees. Protect this state: it can contain repository paths and code excerpts.
+1. Work from the Workforce environment with the installed `workforce` CLI. Configuration is stored at `~/.config/local-ai-workforce/config.toml`; PostgreSQL state runs in the local Docker Compose volume and task worktrees remain under the local state directory. Protect the `.env`, Docker volume, and backups: they can contain repository paths, objectives and code excerpts.
 2. Obtain the absolute path to a **disposable Git repository** created for testing. The connector requires an existing directory with a `.git` entry; it does not discover repositories implicitly. The following path is a disposable example only and is not the StockMindAI path:
 
    ```sh

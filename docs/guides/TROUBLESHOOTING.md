@@ -23,7 +23,7 @@ The opt-in live tests use synthetic fixtures and a hard-coded local endpoint and
 - If `workforce` exists but its launcher references a Python executable under an old project path, the virtual environment may have been moved. Create a fresh environment at the current location, activate it, and reinstall the package; do not assume an existing `.venv` is portable. For example, from the repository root, use `python3 -m venv .venv-fresh`, `source .venv-fresh/bin/activate`, then `python -m pip install -e '.[dev]'`. Preserve anything needed from the old environment before removing it.
 - `Set project_path ... first`, an inaccessible path, or `Configured project_path must be a Git repository` means preflight failed before a run was acquired. Set an existing disposable repository's absolute path, and check its `.git` entry. Do not point it at a production or sensitive repository.
 - An unknown field, out-of-range value, invalid URL or inconsistent token settings can cause configuration validation to fail. `ollama_output_tokens` must be smaller than `ollama_context_tokens`. Check the effective environment overrides and config file; invalid existing configuration may prevent even `workforce config` from loading. `config set` validates before saving and saves all effective settings, including environment overrides.
-- Database or config permission errors require checking the user's access to the configured state directory and config directory. Do not delete the database to clear an active lock; that loses history and is not safe process recovery.
+- PostgreSQL connection errors: check `docker compose ps`, start it with `docker compose up -d postgres`, and verify `WORKFORCE_DATABASE_URL` in the ignored app `.env` matches the Compose database/user/password/port. The port is bound to localhost. Do not delete the database volume to clear an active lock; that loses history and is not safe process recovery.
 
 ## Active run, cancellation or stale lock
 
@@ -37,14 +37,13 @@ After a crash, an active lock is not automatically released just because a proce
 
 ## Inspect persisted errors
 
-The CLI has no run-detail or task-detail command. `workforce status` omits stored error text, `workforce tasks` omits task errors, and `workforce report` shows at most 50 events with details truncated to 160 characters and task IDs shortened. For full diagnostics, use a **read-only** SQLite query against the configured database. The example uses the default state directory; replace the path if `workforce config` shows a different `state_dir`:
+The CLI has no run-detail or task-detail command. `workforce status` omits stored error text, `workforce tasks` omits task errors, and `workforce report` shows at most 50 events with details truncated to 160 characters and task IDs shortened. For full diagnostics, use read-only `psql` queries against the local PostgreSQL container:
 
 ```sh
-DB="$HOME/.local/state/local-ai-workforce/workforce.sqlite3"
-sqlite3 -readonly "$DB" "SELECT id, status, cancellation_requested, started_at, finished_at, error, report FROM workflow_runs ORDER BY rowid DESC LIMIT 10;"
-sqlite3 -readonly "$DB" "SELECT id, status, title, error, result FROM tasks ORDER BY created_at DESC LIMIT 20;"
-sqlite3 -readonly "$DB" "SELECT id, created_at, task_id, kind, details FROM events ORDER BY id DESC LIMIT 50;"
-sqlite3 -readonly "$DB" "SELECT task_id, action, decision, details FROM approvals ORDER BY created_at DESC LIMIT 20;"
+docker compose exec -T postgres psql -U workforce -d workforce -c 'SELECT id, status, cancellation_requested, started_at, finished_at, error, report FROM workflow_runs ORDER BY started_at DESC LIMIT 10;'
+docker compose exec -T postgres psql -U workforce -d workforce -c 'SELECT id, status, title, error, result FROM tasks ORDER BY created_at DESC LIMIT 20;'
+docker compose exec -T postgres psql -U workforce -d workforce -c 'SELECT id, created_at, task_id, kind, details FROM events ORDER BY id DESC LIMIT 50;'
+docker compose exec -T postgres psql -U workforce -d workforce -c 'SELECT task_id, action, decision, details FROM approvals ORDER BY created_at DESC LIMIT 20;'
 ```
 
-The `workflow_runs` row stores a run error and, when produced, the full run report; a caught workflow exception also produces a `workflow_error` event. Task failures have their own error fields and events, and approval decisions also produce events. Failures before acquisition have no new run row; a run with non-completed graph results can have a generic run error plus more specific task errors or a stored report. Cancellation requests are not equivalent to cancellation. Records may contain sensitive objectives, paths and code, so restrict access and sanitize diagnostic output before sharing. Do not edit SQLite records to simulate approval, cancellation or recovery.
+The `workflow_runs` row stores a run error and, when produced, the full run report; a caught workflow exception also produces a `workflow_error` event. Task failures have their own error fields and events, and approval decisions also produce events. Failures before acquisition have no new run row; a run with non-completed graph results can have a generic run error plus more specific task errors or a stored report. Cancellation requests are not equivalent to cancellation. Records may contain sensitive objectives, paths and code, so restrict access and sanitize diagnostic output before sharing. Do not edit database records to simulate approval, cancellation or recovery.

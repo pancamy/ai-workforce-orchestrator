@@ -7,7 +7,7 @@
 - **Tools** (`workforce.tools`): descriptor-relative direct reads/writes on a private sanitized task snapshot, bounded file access, plus allowlisted Git/pytest actions forwarded to the container.
 - **Sandbox workspace** (`workforce.sandbox_workspace`): bounded snapshot archive transfer; validated archive import; fixed Git/pytest supervisor; digest-pinned local Docker image; `network=none`, non-root UID, read-only container root and bounded tmpfs/resources. Original source `.git` is not copied. The source checkout is not bind-mounted.
 - **Isolation gate** (`workforce.isolation`): requires an immutable digest reference. Graph preflight checks image/runtime before Director planning. This is a practical container defense-in-depth boundary, not a formal or independently audited security guarantee.
-- **State** (`workforce.database`): SQLite task, message, approval, event, run lock, cancellation request and final run report history. Manual abandonment releases a stale lock; workflow resume is not implemented.
+- **State** (`workforce.database`): PostgreSQL in a localhost-only Docker container stores tasks, messages, approvals, events, run locks/cancellation, full checkpoint records, reports, project learning and verified training examples. Existing SQLite state is imported once and retained as a backup. Manual abandonment releases a stale lock; workflow resume is not implemented.
 - **Connector**: project path and capabilities are user-configured; target files are not included in the Workforce and never discovered implicitly.
 
 ## Flow

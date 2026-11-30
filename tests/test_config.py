@@ -1,3 +1,5 @@
+import pytest
+
 from workforce.config import WorkforceConfig
 
 
@@ -9,11 +11,13 @@ def test_defaults_are_deny_by_default(tmp_path):
     assert cfg.max_concurrency == 1
     assert cfg.max_agent_steps == 0
     assert cfg.allow_read is True
+    assert cfg.project_learning_enabled is False
 
 
 def test_config_round_trip(tmp_path):
     path = tmp_path / "config.toml"
     cfg = WorkforceConfig(ollama_model="local-coder", project_path=tmp_path,
+                          database_url="postgresql://user:secret@localhost/db",
                           allow_git=True, max_agent_steps=4)
     cfg.save(path)
     loaded = WorkforceConfig.load(path)
@@ -21,6 +25,35 @@ def test_config_round_trip(tmp_path):
     assert loaded.project_path == tmp_path
     assert loaded.allow_git is True
     assert loaded.max_agent_steps == 4
+    assert loaded.project_learning_enabled is False
+    assert "secret" not in path.read_text(encoding="utf-8")
+
+
+def test_database_url_loads_from_environment_and_dotenv(tmp_path, monkeypatch):
+    database_url = "postgresql://workforce:secret@127.0.0.1:54329/workforce"
+    config_path = tmp_path / "config.toml"
+    WorkforceConfig().save(config_path)
+    dotenv_path = tmp_path / ".env"
+    dotenv_path.write_text(f"WORKFORCE_DATABASE_URL={database_url}\n", encoding="utf-8")
+    monkeypatch.delenv("WORKFORCE_DATABASE_URL", raising=False)
+
+    assert WorkforceConfig.load(config_path, dotenv_path=dotenv_path).database_url == database_url
+    monkeypatch.setenv("WORKFORCE_DATABASE_URL", "postgresql://shell:secret@127.0.0.1:54329/workforce")
+    assert "shell" in WorkforceConfig.load(config_path, dotenv_path=dotenv_path).database_url
+
+
+def test_project_learning_can_be_disabled_by_config_or_environment(tmp_path, monkeypatch):
+    path = tmp_path / "config.toml"
+    WorkforceConfig(project_learning_enabled=False).save(path)
+    assert WorkforceConfig.load(path).project_learning_enabled is False
+    monkeypatch.setenv("WORKFORCE_PROJECT_LEARNING_ENABLED", "true")
+    assert WorkforceConfig.load(path).project_learning_enabled is True
+
+
+@pytest.mark.parametrize(("value", "expected"), [("enabled", True), ("disabled", False)])
+def test_auto_train_accepts_enabled_disabled_values(tmp_path, monkeypatch, value, expected):
+    monkeypatch.setenv("WORKFORCE_AUTO_TRAIN", value)
+    assert WorkforceConfig.load(tmp_path / "absent.toml").project_learning_enabled is expected
 
 
 def test_unlimited_step_default_persists_and_environment_can_override(tmp_path, monkeypatch):
