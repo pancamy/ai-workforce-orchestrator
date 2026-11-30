@@ -124,8 +124,10 @@ def test_autonomous_task_uses_isolated_worktree_and_persistent_evidence(tmp_path
                              sandbox_image=TEST_IMAGE)
     database = Database(state / "workforce.sqlite3")
     model = ScriptedModel()
+    progress_events = []
     graph = WorkforceGraph(Director(model), model, ProjectConnector(config, state / "worktrees"), database,
-                           state / "worktrees", max_steps=3, max_revisions=1)
+                           state / "worktrees", max_steps=3, max_revisions=1,
+                           progress_callback=progress_events.append)
     outcome = graph.invoke("Create a small status note")
 
     task = database.list_tasks()[0]
@@ -146,6 +148,20 @@ def test_autonomous_task_uses_isolated_worktree_and_persistent_evidence(tmp_path
     assert "1 passed" in database.recent_events()[0]["details"] or any(
         event["kind"] == "qa_result" and "1 passed" in event["details"]
         for event in database.recent_events(100))
+    progress_kinds = [event["event"] for event in progress_events]
+    assert "plan_ready" in progress_kinds
+    assert "task_started" in progress_kinds
+    assert "agent_step" in progress_kinds
+    assert "tool_started" in progress_kinds and "tool_finished" in progress_kinds
+    assert "diff_ready" in progress_kinds
+    assert "qa_finished" in progress_kinds and "review_finished" in progress_kinds
+    assert "task_completed" in progress_kinds
+    assignment = next(event for event in progress_events if event["event"] == "task_started")
+    assert assignment["role"] == "python_developer"
+    write_event = next(event for event in progress_events
+                       if event["event"] == "tool_started" and event["tool"] == "write_file")
+    assert write_event["arguments"] == {"path": "note.txt", "characters": len("work complete\n")}
+    assert "work complete" not in repr(write_event)
     messages = database.messages(task.id)
     assert {message.kind for message in messages} >= {"assignment", "result", "review_request", "review_result", "qa_result"}
     assert git(worktree_path, "log", "-1", "--format=%s") == "Agent commit"

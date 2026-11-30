@@ -135,6 +135,8 @@ workforce status
 workforce report
 ```
 
+Selama `workforce run` berlangsung, terminal menampilkan rencana Director, role yang menerima tiap task, langkah/tool agen, diff perubahan, hasil QA, temuan review, revisi, commit, dan status akhir. Isi file yang dibaca tidak dicetak; diff dan output tes ditampilkan agar perubahan dan bukti dapat diperiksa. Karena diff/output dapat memuat informasi dari repository, gunakan hanya repository disposable.
+
 Review dan QA dijalankan oleh workflow; commit dibuat di branch `workforce/<UUID>` dalam snapshot private. Tidak ada merge/push otomatis. Periksa laporan dan perubahan sebelum tindakan manual. Jangan arahkan ke StockMindAI; lihat [panduan koneksi StockMindAI yang ditunda](STOCKMINDAI_CONNECTION_GUIDE.md).
 
 ## 8. Menghentikan dan memulihkan run

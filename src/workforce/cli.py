@@ -9,6 +9,7 @@ from pydantic import TypeAdapter, ValidationError
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from workforce import __version__, isolation
 from workforce.config import WorkforceConfig
@@ -160,6 +161,107 @@ print(json.dumps(result))
                   "the production sandbox image.")
 
 
+def _render_progress(event: dict) -> None:
+    """Print live workflow progress without exposing source file contents."""
+    kind = event.get("event")
+    task = str(event.get("task", event.get("title", "")))
+    role = str(event.get("role", event.get("employee", "")))
+
+    def role_label(role_id: str) -> str:
+        employee = EMPLOYEES.get(role_id)
+        return f"{role_id} — {employee.title}" if employee else role_id
+
+    if kind == "plan_started":
+        console.print("\n[Planning] Director is preparing the task plan.", markup=False)
+    elif kind == "plan_ready":
+        console.print("\n[Plan] Proposed task breakdown:", markup=False)
+        table = Table(show_header=True, header_style="bold")
+        table.add_column("#", width=3)
+        table.add_column("Task")
+        table.add_column("Assigned role")
+        table.add_column("Plan")
+        table.add_column("Dependencies")
+        for index, item in enumerate(event.get("tasks", []), start=1):
+            dependencies = ", ".join(str(value) for value in item.get("dependencies", [])) or "none"
+            table.add_row(str(index), Text(str(item.get("title", ""))),
+                          Text(role_label(str(item.get("role", "")))),
+                          Text(str(item.get("description", ""))),
+                          Text(dependencies))
+        console.print(table)
+    elif kind == "task_started":
+        position = f"{event.get('task_index')}/{event.get('total_tasks')}"
+        console.print(f"\n[Task {position}] {role_label(role)} assigned: {task}", markup=False)
+        console.print(f"  Branch: {event.get('branch', 'not available')}", markup=False)
+        if event.get("dependencies"):
+            console.print(f"  Depends on: {', '.join(map(str, event['dependencies']))}", markup=False)
+    elif kind == "attempt_started":
+        console.print(f"  [Attempt {event.get('attempt')}/{event.get('max_attempts')}] "
+                  f"{role_label(role)} working.",
+                      markup=False)
+    elif kind == "agent_step":
+        limit = event.get("max_steps") or "unlimited"
+        console.print(f"    [{role_label(role)}] step {event.get('step')}/{limit}: "
+                  "requesting next action.", markup=False)
+    elif kind == "tool_started":
+        arguments = event.get("arguments", {})
+        suffix = f" {arguments}" if arguments else ""
+        console.print(f"    [{role_label(role)}] -> {event.get('tool')}{suffix}", markup=False)
+    elif kind == "tool_finished":
+        status = "OK" if event.get("ok") else "FAILED"
+        console.print(f"    [{role_label(role)}] <- {event.get('tool')}: {status}", markup=False)
+        if event.get("result"):
+            console.print(Text("      " + str(event["result"])))
+    elif kind == "tool_denied" or kind == "tool_blocked":
+        console.print(f"    [{role_label(role)}] {event.get('tool')} blocked: "
+                  f"{event.get('reason', '')}", markup=False)
+    elif kind == "agent_result":
+        changed = ", ".join(event.get("files_changed", [])) or "none"
+        console.print(f"  Agent result ({event.get('status')}); files changed: {changed}", markup=False)
+        if event.get("summary"):
+            console.print(Text(f"    {event['summary']}"))
+    elif kind == "agent_failed":
+        console.print(f"  Agent failed: {event.get('reason', '')}", markup=False)
+    elif kind == "diff_ready":
+        console.print(f"\n[Changes] {task}:", markup=False)
+        if not event.get("has_changes"):
+            console.print("  No diff produced.", markup=False)
+        else:
+            diff = str(event.get("diff", ""))
+            console.print(Text(diff[:8000]))
+            if event.get("truncated") or len(diff) > 8000:
+                console.print("  ... diff truncated for terminal display", markup=False)
+    elif kind == "qa_started":
+        console.print(f"\n[QA] {role} checking {task}.", markup=False)
+    elif kind == "qa_finished":
+        console.print(f"[QA] {'PASSED' if event.get('ok') else 'FAILED'}", markup=False)
+        if event.get("output"):
+            console.print(Text(str(event["output"])))
+    elif kind == "review_started":
+        console.print(f"\n[Review] {role} reviewing {task}.", markup=False)
+    elif kind == "review_finished":
+        console.print(f"[Review] {'APPROVED' if event.get('approved') else 'CHANGES REQUIRED'}",
+                      markup=False)
+        if event.get("findings"):
+            console.print(Text(str(event["findings"])))
+    elif kind == "revision_requested":
+        console.print(f"[Revision] Returning to {role}; attempt {event.get('attempt')}.", markup=False)
+    elif kind == "commit_started":
+        console.print(f"[Git] Committing verified changes on {event.get('branch')}.", markup=False)
+    elif kind == "commit_finished":
+        console.print(f"[Git] Commit {'created' if event.get('ok') else 'failed'}.", markup=False)
+        if event.get("output"):
+            console.print(Text(str(event["output"])))
+    elif kind == "task_completed":
+        console.print(f"\n[Task {event.get('task_index')}/{event.get('total_tasks')}] COMPLETED: {task}",
+                      markup=False)
+        console.print(f"  Role: {role_label(role)}; review approved; QA passed; branch: {event.get('branch')}",
+                      markup=False)
+    elif kind == "task_failed":
+        console.print(f"\n[Task {event.get('task_index')}/{event.get('total_tasks')}] FAILED: {task}",
+                      markup=False)
+        console.print(Text(f"  Role: {role_label(role)}; {event.get('reason', '')}"))
+
+
 @app.command()
 def run(objective: str = typer.Argument(..., help="Software maintenance objective")) -> None:
     config, db, model = services()
@@ -185,13 +287,15 @@ def run(objective: str = typer.Argument(..., help="Software maintenance objectiv
     error = None
     try:
         console.print(f"Run ID: {run_state.id}")
+        console.print(f"Objective: {objective}", markup=False)
         try:
             connector = ProjectConnector(config, config.state_dir / "worktrees")
         except ValueError as exc:
             raise typer.BadParameter(str(exc)) from exc
         run_model = model.for_run(config)
         graph = WorkforceGraph(Director(run_model), run_model, connector, db,
-                               config.state_dir / "worktrees", config.max_agent_steps, config.max_revisions)
+                               config.state_dir / "worktrees", config.max_agent_steps, config.max_revisions,
+                               _render_progress)
         graph.run_id = run_state.id
         if db.cancellation_requested(run_state.id):
             terminal_status = WorkflowStatus.CANCELLED
@@ -208,6 +312,7 @@ def run(objective: str = typer.Argument(..., help="Software maintenance objectiv
         terminal_status = (WorkflowStatus.CANCELLED if result.get("cancelled") is True
                            else WorkflowStatus.COMPLETED if valid_results
                            else WorkflowStatus.FAILED)
+        console.print(f"\nWorkflow state: {terminal_status}", markup=False)
         console.print(Panel(report_text, title="Run report"))
         if terminal_status == WorkflowStatus.COMPLETED and db.cancellation_requested(run_state.id):
             console.print("Cancellation was requested but not acknowledged by the workflow.")

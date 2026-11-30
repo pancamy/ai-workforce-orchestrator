@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from itertools import count
+from typing import Any
 
 from workforce.database import Database
 from workforce.employees import EMPLOYEES, Employee
@@ -57,12 +59,45 @@ def _tool_contracts(employee: Employee, database: Database | None,
 
 class EmployeeAgent:
     def __init__(self, employee: Employee, model: ModelProvider, tools: WorkspaceTools, max_steps: int,
-                 database: Database | None = None):
+                 database: Database | None = None,
+                 progress_callback: Callable[[dict[str, Any]], None] | None = None):
         self.employee = employee
         self.model = model
         self.tools = tools
         self.max_steps = max_steps
         self.database = database
+        self.progress_callback = progress_callback
+
+    def _notify_progress(self, event: str, **details: Any) -> None:
+        if self.progress_callback is not None:
+            self.progress_callback({"event": event, **details})
+
+    @staticmethod
+    def _progress_arguments(tool: str, arguments: dict) -> dict:
+        if tool == "write_file":
+            content = arguments.get("content")
+            return {"path": arguments.get("path"),
+                    "characters": len(content) if isinstance(content, str) else 0}
+        if tool == "message":
+            return {key: arguments.get(key) for key in ("recipient", "kind") if key in arguments}
+        if tool in {"remember", "share_knowledge"}:
+            content = arguments.get("content")
+            return {"characters": len(content) if isinstance(content, str) else 0}
+        return {key: arguments[key] for key in ("path", "staged", "message") if key in arguments}
+
+    @staticmethod
+    def _progress_result(tool: str, arguments: dict, output: str, ok: bool) -> str:
+        if tool == "read_file":
+            return f"Read {len(output)} characters; file contents omitted from terminal log."
+        if tool == "write_file":
+            content = arguments.get("content")
+            characters = len(content) if isinstance(content, str) else 0
+            return f"Updated {arguments.get('path', 'file')} ({characters} characters)."
+        if tool in {"run_tests", "git_status", "list_files"}:
+            return output
+        if tool == "git_commit":
+            return "Commit created." if ok else output
+        return f"{tool} completed." if ok else output
 
     def _memory_context(self, task: Task, budget: int) -> str:
         if self.database is None:
@@ -107,6 +142,8 @@ class EmployeeAgent:
 
         def cancelled() -> AgentResult | None:
             if run_id is not None and self.database is not None and self.database.cancellation_requested(run_id):
+                self._notify_progress("agent_done", employee=self.employee.id, task=task.title,
+                                      status="cancelled", summary="Stopped at a cooperative boundary.")
                 return AgentResult(task_id=task.id, employee=self.employee.id,
                                    summary="Cancellation requested; execution stopped at a cooperative boundary.",
                                    actions=actions, files_changed=sorted(changed), tests=tests,
@@ -129,6 +166,8 @@ class EmployeeAgent:
                 self.database.event("agent_loop_guard", {"employee": self.employee.id,
                                     "repeated_requests": repeated_tool_requests,
                                     "files_changed": sorted(changed), "handoff": bool(changed)}, task.id)
+            self._notify_progress("agent_done", employee=self.employee.id, task=task.title,
+                                  status=status, summary=summary)
             return AgentResult(task_id=task.id, employee=self.employee.id, summary=summary,
                                actions=actions, files_changed=sorted(changed), tests=tests,
                                status=status)
@@ -216,6 +255,8 @@ class EmployeeAgent:
                                  self._memory_context(task, memory_budget))
             if result := cancelled():
                 return result
+            self._notify_progress("agent_step", employee=self.employee.id, task=task.title,
+                                  step=step + 1, max_steps=self.max_steps or None)
             system_prompt = self.employee.instructions
             if repeated_tool_name is not None and repeated_tool_arguments is not None:
                 system_prompt += (
@@ -233,6 +274,8 @@ class EmployeeAgent:
             tool = decision.get("tool")
             summary = str(decision.get("summary", ""))
             if tool == "done":
+                self._notify_progress("agent_done", employee=self.employee.id, task=task.title,
+                                      summary=summary, status="completed" if summary else "incomplete")
                 return AgentResult(task_id=task.id, employee=self.employee.id, summary=summary,
                                    actions=actions, files_changed=sorted(changed), tests=tests,
                                    status="completed" if summary else "incomplete")
@@ -248,6 +291,8 @@ class EmployeeAgent:
                           else "Tool is not permitted for this employee")
                 actions.append({"tool": str(tool), "ok": False, "output": output})
                 self._audit_tool(task, step + 1, tool, False)
+                self._notify_progress("tool_denied", employee=self.employee.id, task=task.title,
+                                      tool=str(tool), reason=output)
                 if isinstance(tool, str) and tool in temporarily_blocked_tools:
                     repeated_tool_requests += 1
                     if repeated_tool_requests >= 2:
@@ -270,8 +315,15 @@ class EmployeeAgent:
                     if recovered is not None:
                         write_arguments, write_result, recovery_summary = recovered
                         self._audit_tool(task, step + 1, "write_file", write_result.ok)
+                        self._notify_progress("tool_started", employee=self.employee.id, task=task.title,
+                                              step=step + 1, tool="write_file",
+                                              arguments=self._progress_arguments("write_file", write_arguments))
                         actions.append({"tool": "write_file", "arguments": write_arguments,
                                         "ok": write_result.ok, "output": write_result.output[:1500]})
+                        self._notify_progress("tool_finished", employee=self.employee.id, task=task.title,
+                                              step=step + 1, tool="write_file", ok=write_result.ok,
+                                              result=self._progress_result("write_file", write_arguments,
+                                                                           write_result.output, write_result.ok))
                         if write_result.ok and write_result.metadata.get("changed", True):
                             changed.add(str(write_arguments["path"]))
                             if self.database is not None:
@@ -295,6 +347,8 @@ class EmployeeAgent:
                           f"or correct the arguments: {previous_output[:500]}")
                 ok = False
                 result = None
+                self._notify_progress("tool_blocked", employee=self.employee.id, task=task.title,
+                                      tool=str(tool), reason=output)
             else:
                 repeated_tool_requests = 0
                 repeated_tool_name = None
@@ -306,6 +360,9 @@ class EmployeeAgent:
                 return result
             if not repeated_request:
                 executed = True
+                self._notify_progress("tool_started", employee=self.employee.id, task=task.title,
+                                      step=step + 1, tool=str(tool),
+                                      arguments=self._progress_arguments(str(tool), arguments))
                 try:
                     if memory_action:
                         content = arguments.get("content")
@@ -329,8 +386,11 @@ class EmployeeAgent:
                     else:
                         result = self.tools.dispatch(tool, arguments)
                         output, ok = result.output, result.ok
-                except Exception:
+                except Exception as exc:
                     self._audit_tool(task, step + 1, tool, False)
+                    self._notify_progress("tool_finished", employee=self.employee.id, task=task.title,
+                                          step=step + 1, tool=str(tool), ok=False,
+                                          result=f"{type(exc).__name__}: {exc}")
                     raise
             self._audit_tool(task, step + 1, tool, ok)
             actions.append({"tool": tool, "arguments": arguments, "ok": ok, "output": output[:1500]})
@@ -358,6 +418,12 @@ class EmployeeAgent:
                 tool_results[fingerprint] = (True, output)
             elif executed:
                 tool_results[fingerprint] = (False, output)
+            if executed:
+                self._notify_progress(
+                    "tool_finished", employee=self.employee.id, task=task.title,
+                    step=step + 1, tool=str(tool), ok=ok,
+                    result=self._progress_result(str(tool), arguments, output, ok),
+                )
             if tool == "run_tests":
                 tests.append(output[-1000:])
             history.append(f"{tool} ok={ok}: {output[:1500]}")
@@ -367,8 +433,10 @@ class EmployeeAgent:
                 return finish_after_loop_guard()
         if result := cancelled():
             return result
-        return AgentResult(task_id=task.id, employee=self.employee.id,
-                           summary="Execution budget exhausted; no verified completion was reported.",
+        summary = "Execution budget exhausted; no verified completion was reported."
+        self._notify_progress("agent_done", employee=self.employee.id, task=task.title,
+                              status="budget_exhausted", summary=summary)
+        return AgentResult(task_id=task.id, employee=self.employee.id, summary=summary,
                            actions=actions, files_changed=sorted(changed), tests=tests, status="budget_exhausted")
 
     @staticmethod

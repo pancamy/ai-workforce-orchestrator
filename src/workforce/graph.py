@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import TypedDict
+from collections.abc import Callable
+from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
@@ -28,7 +29,8 @@ class WorkflowCancelled(Exception):
 
 class WorkforceGraph:
     def __init__(self, director: Director, model: ModelProvider, connector: ProjectConnector,
-                 database: Database, worktree_root, max_steps: int, max_revisions: int):
+                 database: Database, worktree_root, max_steps: int, max_revisions: int,
+                 progress_callback: Callable[[dict[str, Any]], None] | None = None):
         self.director = director
         self.model = model
         self.connector = connector
@@ -36,6 +38,7 @@ class WorkforceGraph:
         self.worktree_root = worktree_root
         self.max_steps = max_steps
         self.max_revisions = max_revisions
+        self.progress_callback = progress_callback
         self.run_id: str | None = None
         self._tasks: list[Task] = []
         graph = StateGraph(WorkflowState)
@@ -51,6 +54,10 @@ class WorkforceGraph:
         graph.add_edge("qa", "report")
         graph.add_edge("report", END)
         self.compiled = graph.compile()
+
+    def _notify_progress(self, event: str, **details: Any) -> None:
+        if self.progress_callback is not None:
+            self.progress_callback({"event": event, **details})
 
     def invoke(self, objective: str) -> dict:
         image = getattr(getattr(self.connector, "config", None), "sandbox_image", None)
@@ -78,23 +85,33 @@ class WorkforceGraph:
 
     def _plan(self, state: WorkflowState) -> dict:
         self._check_cancelled()
+        self._notify_progress("plan_started", objective=state["objective"])
         tasks = self.director.plan(state["objective"])
         self._check_cancelled()
         self._tasks = tasks
         for task in tasks:
             self.database.save_task(task)
         self.database.event("plan_created", {"task_ids": [task.id for task in tasks]})
+        self._notify_progress("plan_ready", tasks=[{
+            "title": task.title,
+            "description": task.description,
+            "role": task.role,
+            "dependencies": task.dependencies,
+        } for task in tasks])
         return {"tasks": tasks}
 
     def _execute(self, state: WorkflowState) -> dict:
         isolation.require_isolated_execution(self.connector.config.sandbox_image)
         results: list[dict] = []
+        total_tasks = len(state["tasks"])
         if not self.connector.config.allow_git:
-            for task in state["tasks"]:
+            for task_index, task in enumerate(state["tasks"], start=1):
                 task.status = TaskStatus.FAILED
                 task.error = "Git isolation is required; set allow_git=true after review"
                 task.updated_at = utc_now()
                 self.database.save_task(task)
+                self._notify_progress("task_failed", task_index=task_index, total_tasks=total_tasks,
+                                      title=task.title, role=task.role, reason=task.error)
                 results.append({"task_id": task.id, "status": "blocked", "summary": task.error})
             return {"results": results}
 
@@ -107,16 +124,18 @@ class WorkforceGraph:
         try:
             worktrees.initialize()
         except Exception as exc:  # noqa: BLE001 - sandbox setup failure must stop execution
-            for task in state["tasks"]:
+            for task_index, task in enumerate(state["tasks"], start=1):
                 task.status = TaskStatus.FAILED
                 task.error = f"Could not initialize sandbox source snapshot: {type(exc).__name__}: {exc}"
                 task.updated_at = utc_now()
                 self.database.save_task(task)
+                self._notify_progress("task_failed", task_index=task_index, total_tasks=total_tasks,
+                                      title=task.title, role=task.role, reason=task.error)
                 results.append({"task_id": task.id, "status": "failed", "summary": task.error})
             return {"results": results}
 
         previous_branch = "main"
-        for task in state["tasks"]:
+        for task_index, task in enumerate(state["tasks"], start=1):
             self._check_cancelled()
             dependencies = [self.database.get_task(dep) for dep in task.dependencies]
             incomplete = [dep_id for dep_id, dep in zip(task.dependencies, dependencies)
@@ -126,6 +145,8 @@ class WorkforceGraph:
                 task.error = f"Dependencies incomplete: {incomplete}"
                 task.updated_at = utc_now()
                 self.database.save_task(task)
+                self._notify_progress("task_failed", task_index=task_index, total_tasks=total_tasks,
+                                      title=task.title, role=task.role, reason=task.error)
                 results.append({"task_id": task.id, "status": "failed", "summary": task.error})
                 continue
 
@@ -141,6 +162,8 @@ class WorkforceGraph:
                 task.error = f"Could not create private sandbox task branch: {type(exc).__name__}: {exc}"
                 task.updated_at = utc_now()
                 self.database.save_task(task)
+                self._notify_progress("task_failed", task_index=task_index, total_tasks=total_tasks,
+                                      title=task.title, role=task.role, reason=task.error)
                 results.append({"task_id": task.id, "status": "failed", "summary": task.error})
                 continue
 
@@ -151,7 +174,11 @@ class WorkforceGraph:
                                               kind="assignment", content=task.description,
                                               payload={"branch": branch, "dependencies": task.dependencies}))
             self.database.event("task_accepted", {"employee": task.role, "branch": branch}, task.id)
-            agent = EmployeeAgent(EMPLOYEES[task.role], self.model, tools, self.max_steps, self.database)
+            self._notify_progress("task_started", task_index=task_index, total_tasks=total_tasks,
+                                  title=task.title, description=task.description, role=task.role,
+                                  branch=branch, dependencies=task.dependencies)
+            agent = EmployeeAgent(EMPLOYEES[task.role], self.model, tools, self.max_steps, self.database,
+                                  self.progress_callback)
             task.status = TaskStatus.RUNNING
             self.database.save_task(task)
             feedback = ""
@@ -161,13 +188,20 @@ class WorkforceGraph:
 
             for attempt in range(self.max_revisions + 1):
                 self._check_cancelled()
+                self._notify_progress("attempt_started", task=task.title, role=task.role,
+                                      attempt=attempt + 1, max_attempts=self.max_revisions + 1)
                 try:
                     execution = agent.execute(task, feedback, run_id=self.run_id)
                 except Exception as exc:  # noqa: BLE001 - record arbitrary provider/tool failures
                     final_result = {"task_id": task.id, "status": "failed",
                                     "summary": f"Employee execution failed: {type(exc).__name__}: {exc}"}
+                    self._notify_progress("agent_failed", task=task.title, role=task.role,
+                                          reason=final_result["summary"])
                     break
                 self._check_cancelled()
+                self._notify_progress("agent_result", task=task.title, role=task.role,
+                                      status=execution.status, summary=execution.summary,
+                                      files_changed=execution.files_changed)
                 self.database.add_message(Message(task_id=task.id, sender=task.role, recipient="director",
                                                   kind="result", content=execution.summary,
                                                   payload={"status": execution.status,
@@ -186,6 +220,9 @@ class WorkforceGraph:
                     diff_output, diff_ok = stage.output, False
                 has_change = bool(diff_output.strip())
                 diff_complete = len(diff_output) <= 10000
+                self._notify_progress("diff_ready", task=task.title, ok=diff_ok,
+                                      has_changes=has_change, diff=diff_output[:10000],
+                                      truncated=len(diff_output) > 10000)
                 self.database.add_message(Message(task_id=task.id, sender="director", recipient="code_reviewer",
                                                   kind="review_request", content="Review implementation and evidence",
                                                   payload={"diff": diff_output[:10000], "actions": execution.actions}))
@@ -196,6 +233,8 @@ class WorkforceGraph:
                 analysis_only_roles = {"software_architect", "code_reviewer", "security_reviewer",
                                        "model_evaluator", "quant_researcher"}
                 analysis_only = not has_change and task.role in analysis_only_roles
+                self._notify_progress("qa_started", task=task.title, role="qa_engineer",
+                                      analysis_only=analysis_only)
                 if analysis_only and before_head.ok and before_status.ok:
                     qa = ToolResult(ok=True, output="QA not applicable: analysis-only task made no changes.")
                 elif before_head.ok and before_status.ok:
@@ -217,12 +256,15 @@ class WorkforceGraph:
                                                   kind="qa_result", content=qa.output[:4000],
                                                   payload={"ok": qa.ok, "metadata": qa.metadata}))
                 self.database.event("qa_result", {"ok": qa.ok, "output": qa.output[-4000:]}, task.id)
+                self._notify_progress("qa_finished", task=task.title, ok=qa.ok,
+                                      output=qa.output[-4000:])
 
                 review_ok = False
                 review_text = ""
                 action_evidence = any(action.get("ok") for action in execution.actions)
                 analysis_roles = {"software_architect", "qa_engineer", "code_reviewer",
                                   "security_reviewer", "model_evaluator", "quant_researcher"}
+                self._notify_progress("review_started", task=task.title, role="code_reviewer")
                 try:
                     review = parse_json_response(self.model.complete(
                         EMPLOYEES["code_reviewer"].instructions,
@@ -244,6 +286,8 @@ class WorkforceGraph:
                 except Exception as exc:  # noqa: BLE001 - review must fail closed on provider errors
                     review_text = f"Review failed closed: {exc}"
                 self._check_cancelled()
+                self._notify_progress("review_finished", task=task.title, approved=review_ok,
+                                      findings=review_text)
                 self.database.add_message(Message(task_id=task.id, sender="code_reviewer", recipient="director",
                                                   kind="review_result", content=review_text,
                                                   payload={"approved": review_ok}))
@@ -256,8 +300,11 @@ class WorkforceGraph:
                         commit_ok = False
                         review_text += f" Git status failed: {status_before_commit.output}"
                     elif len(status_before_commit.output.strip().splitlines()) > 1:
+                        self._notify_progress("commit_started", task=task.title, branch=branch)
                         committed = tools.dispatch("git_commit", {"message": f"Workforce: {task.title[:60]}"})
                         commit_ok = committed.ok
+                        self._notify_progress("commit_finished", task=task.title, branch=branch,
+                                              ok=commit_ok, output=committed.output)
                         if not commit_ok:
                             review_text += f" Commit failed: {committed.output}"
 
@@ -276,6 +323,9 @@ class WorkforceGraph:
                     self.database.save_task(task)
                     self.database.event("task_completed", {"branch": branch,
                                                             "qa": qa.output[-1000:]}, task.id)
+                    self._notify_progress("task_completed", task_index=task_index, total_tasks=total_tasks,
+                                          title=task.title, role=task.role, branch=branch,
+                                          qa_ok=qa.ok, review_ok=review_ok)
                     final_result = {"task_id": task.id, "employee": task.role, "status": "completed",
                                     "summary": verified_summary, "review": review_text,
                                     "tests": qa.output[-2000:], "branch": branch}
@@ -289,6 +339,9 @@ class WorkforceGraph:
                                                   kind="revision_request", content=feedback,
                                                   payload={"attempt": attempt + 1,
                                                            "max_revisions": self.max_revisions}))
+                self._notify_progress("revision_requested", task=task.title, role=task.role,
+                                      attempt=attempt + 1, review_ok=review_ok, qa_ok=qa.ok,
+                                      findings=review_text)
                 task.revision_count = attempt + 1
                 task.updated_at = utc_now()
                 self.database.save_task(task)
@@ -307,6 +360,8 @@ class WorkforceGraph:
                 task.updated_at = utc_now()
                 self.database.save_task(task)
                 self.database.event("task_not_completed", {"status": str(task.status), "error": task.error}, task.id)
+                self._notify_progress("task_failed", task_index=task_index, total_tasks=total_tasks,
+                                      title=task.title, role=task.role, reason=task.error)
                 final_result["status"] = str(task.status)
                 final_result["summary"] = task.error
             results.append(final_result)

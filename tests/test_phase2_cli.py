@@ -303,6 +303,42 @@ def test_cli_persists_mocked_graph_outcomes(setup_cli, monkeypatch, outcome, exp
         assert "did not complete" in run.error
 
 
+def test_cli_renders_live_plan_role_qa_review_and_task_events(setup_cli, monkeypatch):
+    runner, _, _ = setup_cli
+
+    class Graph:
+        def __init__(self, *args):
+            self.progress = args[-1]
+
+        def invoke(self, objective):
+            self.progress({"event": "plan_ready", "tasks": [{
+                "title": "Fix addition", "description": "Correct add() and run tests.",
+                "role": "python_developer", "dependencies": [],
+            }]})
+            self.progress({"event": "task_started", "task_index": 1, "total_tasks": 1,
+                           "title": "Fix addition", "description": "Correct add() and run tests.",
+                           "role": "python_developer", "branch": "workforce/task-123", "dependencies": []})
+            self.progress({"event": "diff_ready", "task": "Fix addition", "ok": True,
+                           "has_changes": True, "diff": "+    return a + b\n", "truncated": False})
+            self.progress({"event": "qa_finished", "task": "Fix addition", "ok": True,
+                           "output": "1 passed"})
+            self.progress({"event": "review_finished", "task": "Fix addition", "approved": True,
+                           "findings": "Change is correct."})
+            self.progress({"event": "task_completed", "task_index": 1, "total_tasks": 1,
+                           "title": "Fix addition", "role": "python_developer",
+                           "branch": "workforce/task-123", "qa_ok": True, "review_ok": True})
+            return {"results": [{"status": "completed"}], "report": "verified"}
+
+    monkeypatch.setattr(cli, "WorkforceGraph", Graph)
+    result = runner.invoke(cli.app, ["run", "Fix addition"])
+
+    assert result.exit_code == 0, result.output
+    for expected in ("Proposed task breakdown", "python_developer", "Fix addition",
+                     "[Changes]", "return a + b", "[QA] PASSED", "[Review] APPROVED",
+                     "COMPLETED", "Workflow state: completed"):
+        assert expected in result.output
+
+
 def test_missing_graph_results_must_not_claim_completion(setup_cli, monkeypatch):
     # Mocked graph tests bookkeeping, not isolation or acceptance of a real run.
     runner, _, path = setup_cli
