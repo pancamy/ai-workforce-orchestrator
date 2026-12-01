@@ -2,6 +2,7 @@ import json
 import stat
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Barrier
 
 import pytest
@@ -623,6 +624,63 @@ def test_model_training_export_fails_below_minimum(setup_cli):
 
     assert result.exit_code == 1
     assert "Not enough verified examples" in result.output
+
+
+def test_model_training_cli_requires_explicit_inputs(setup_cli):
+    runner, _, _ = setup_cli
+    assert "--base-model" in runner.invoke(cli.app, ["model-training", "train"]).output
+    assert "--candidate-id" in runner.invoke(cli.app, ["model-training", "evaluate"]).output
+    assert "--candidate-id" in runner.invoke(cli.app, ["model-training", "promote"]).output
+
+
+def test_model_training_cli_promotes_only_after_confirmation(setup_cli, monkeypatch):
+    runner, _, _ = setup_cli
+    calls = []
+    monkeypatch.setattr(cli.ModelTrainer, "get", lambda self, candidate_id:
+                        {"candidate_id": candidate_id, "candidate_name": "my-model"})
+    monkeypatch.setattr(cli.ModelTrainer, "promote", lambda self, candidate:
+                        calls.append(candidate) or {"ollama_name": "my-model"})
+    args = ["model-training", "promote", "--candidate-id", "candidate"]
+    assert runner.invoke(cli.app, args, input="n\n").exit_code != 0
+    assert not calls
+    result = runner.invoke(cli.app, args, input="y\n")
+    assert result.exit_code == 0, result.output
+    assert len(calls) == 1 and "configured model unchanged" in result.output
+
+
+def test_model_training_cli_full_workflow(setup_cli, monkeypatch):
+    runner, config, db_path = setup_cli
+    database = Database(db_path)
+    for index in range(5):
+        database.save_model_training_example(
+            project_root=str(config.project_path.resolve()), task_id=f"task-{index}", run_id=None,
+            prompt=f"prompt {index}", completion=f"completion {index}",
+            review_approved=True, qa_passed=True,
+        )
+    monkeypatch.setattr(cli.ModelTrainer, "_executable", staticmethod(lambda name: f"/bin/{name}"))
+    calls = []
+
+    def run(args, timeout, cwd=None):
+        calls.append(args)
+        if "--train" in args:
+            Path(args[args.index("--adapter-path") + 1]).mkdir()
+        elif args[0].endswith("mlx_lm.fuse"):
+            Path(args[args.index("--save-path") + 1]).mkdir()
+        elif "--test" in args:
+            return "Test loss 1.000, Test ppl 2.718."
+        return ""
+
+    monkeypatch.setattr(cli.ModelTrainer, "_run", staticmethod(run))
+    assert runner.invoke(cli.app, ["model-training", "export", "--min-examples", "5"]).exit_code == 0
+    result = runner.invoke(cli.app, ["model-training", "train", "--base-model", "mlx/example"])
+    assert result.exit_code == 0, result.output
+    candidate = cli.ModelTrainer(config.project_path, "unused", "workforce-trained").status()[0]
+    candidate_id = candidate["candidate_id"]
+    result = runner.invoke(cli.app, ["model-training", "evaluate", "--candidate-id", candidate_id])
+    assert result.exit_code == 0 and "passed: True" in result.output
+    result = runner.invoke(cli.app, ["model-training", "promote", "--candidate-id", candidate_id], input="y\n")
+    assert result.exit_code == 0, result.output
+    assert calls[-1][1] == "create"
 
 
 def test_run_automatically_uses_latest_project_context(setup_cli, monkeypatch):

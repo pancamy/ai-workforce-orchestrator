@@ -47,7 +47,7 @@ Build the container runtime using [the sandbox guide](SANDBOX_EKSPERIMENTAL.md),
 | `workforce learning status` | Show the automatic-learning switch, saved project examples, and checkpoint availability. |
 | `workforce learning train [CHECKPOINT_ID]` | Manually import completed task examples from the latest or selected project checkpoint into contextual learning memory. |
 | `workforce learning forget` | Erase this project's learned task examples and checkpoints. |
-| `workforce model-training status` / `workforce model-training export` | Inspect verified examples or export train/validation JSONL for a separate, manually run trainer. Export does not train or activate an Ollama model. |
+| `workforce model-training status` / `export` / `train` / `evaluate` / `promote` | Inspect and export verified examples, manually train and evaluate an MLX candidate, and explicitly promote it to Ollama. See [model training](MODEL_TRAINING.md). |
 | `workforce run "OBJECTIVE" --direct-checkout --resume-checkpoint ID` | Continue from a saved checkpoint on its matching active branch; checkpoint history is untrusted context, not instructions. |
 | `workforce run "OBJECTIVE" --publish-branch` | Explicit opt-in: after all tasks pass QA and review, create a local `workforce/<UUID>` branch in the configured source repository. Does not switch checkout, merge, or push; requires clean tracked files and an unchanged source HEAD. |
 | `workforce stop` | Request cooperative cancellation of the active run, if any. |

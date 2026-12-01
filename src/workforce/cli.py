@@ -24,6 +24,7 @@ from workforce.employees import EMPLOYEES
 from workforce.graph import WorkforceGraph
 from workforce.hardware import detect_hardware
 from workforce.llm import OllamaProvider
+from workforce.model_training import ModelTrainer, ModelTrainingError
 from workforce.sandbox_lab import SandboxLabError, run_python
 from workforce.sandbox_workspace import SandboxWorkspace, SandboxWorkspaceError
 from workforce.schemas import TaskStatus, WorkflowStatus, utc_now
@@ -684,11 +685,20 @@ def learning(
 
 @app.command("model-training")
 def model_training(
-    action: str = typer.Argument("status", help="Use 'status' or manually 'export' verified examples."),
+    action: str = typer.Argument("status", help="status, export, train, evaluate, or promote"),
     min_examples: int = typer.Option(20, "--min-examples", min=1, max=1000,
                                     help="Minimum verified examples required before export."),
+    base_model: str | None = typer.Option(None, "--base-model", help="MLX-compatible Hugging Face model or local directory."),
+    candidate_id: str | None = typer.Option(None, "--candidate-id", help="Exact candidate UUID for evaluation or promotion."),
+    candidate_name: str | None = typer.Option(None, "--candidate-name", help="Ollama name for the candidate."),
+    dataset: Path | None = typer.Option(None, "--dataset", help="Directory with train.jsonl and valid.jsonl."),
+    iters: int = typer.Option(120, "--iters", min=1),
+    batch_size: int = typer.Option(1, "--batch-size", min=1),
+    num_layers: int = typer.Option(4, "--num-layers", min=1),
+    max_loss_increase: float = typer.Option(0.0, "--max-loss-increase", min=0.0,
+                                             help="Maximum absolute test-loss increase vs baseline."),
 ) -> None:
-    """Inspect or export reviewed/QA-passing code examples for a separate manual trainer."""
+    """Export examples, train and evaluate MLX candidates, and explicitly promote to Ollama."""
     config, db, _ = services()
     project = require_project(config)
     project_root = str(project.resolve())
@@ -696,10 +706,48 @@ def model_training(
     if action == "status":
         console.print(f"Verified fine-tuning examples: {count}")
         console.print(f"Manual dataset export threshold: {min_examples}")
-        console.print("No model weights are trained or activated by this command.")
+        try:
+            candidates = ModelTrainer(project, "unused", "workforce-trained").status()
+        except (ModelTrainingError, OSError) as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        for candidate in candidates:
+            console.print(f"Candidate {candidate['candidate_id']}: {candidate['candidate_name']} "
+                          f"evaluated={candidate.get('evaluated', False)} "
+                          f"passed={candidate.get('evaluation_passed', False)} "
+                          f"promoted={candidate.get('promoted', False)}", markup=False)
+        console.print("Status does not train or activate model weights.")
+        return
+    if action in {"train", "evaluate", "promote"}:
+        if action == "train" and not base_model:
+            raise typer.BadParameter("Training requires --base-model (a Hugging Face model or local MLX directory)")
+        if action != "train" and not candidate_id:
+            raise typer.BadParameter(f"{action} requires --candidate-id")
+        try:
+            trainer = ModelTrainer(project, base_model or "unused", "workforce-trained",
+                                   iters=iters, batch_size=batch_size, num_layers=num_layers)
+            if action == "train":
+                RepositoryCheckpoints(project, db).latest()
+                result = trainer.train(dataset or project / ".workforce" / "training", candidate_name)
+                console.print(f"Trained candidate {result['candidate_id']}: {result['candidate_name']}", markup=False)
+                console.print(f"Evaluation split: {result['evaluation_split']}", markup=False)
+            elif action == "evaluate":
+                result = trainer.evaluate({"candidate_id": candidate_id}, max_loss_increase)
+                console.print(f"Baseline loss: {result['baseline_loss']}; candidate loss: {result['candidate_loss']}; "
+                              f"passed: {result['evaluation_passed']}; split: {result['evaluation_split']}")
+                if not result["evaluation_passed"]:
+                    raise typer.Exit(1)
+            else:
+                candidate = trainer.get(candidate_id or "")
+                console.print(f"Ollama create may replace an existing model named {candidate['candidate_name']}.", markup=False)
+                typer.confirm("Promote this evaluated candidate?", abort=True)
+                result = trainer.promote(candidate)
+                console.print(f"Created Ollama model {result['ollama_name']}; configured model unchanged.", markup=False)
+        except (CheckpointError, ModelTrainingError, OSError) as exc:
+            console.print(f"Model training error: {exc}", markup=False)
+            raise typer.Exit(1) from exc
         return
     if action != "export":
-        raise typer.BadParameter("Use `workforce model-training status` or `workforce model-training export`")
+        raise typer.BadParameter("Use status, export, train, evaluate, or promote")
     required_examples = max(min_examples, 5)
     if count < required_examples:
         console.print(f"Not enough verified examples: {count}/{required_examples}.")
