@@ -369,13 +369,17 @@ def test_analysis_only_run_stays_on_active_branch_and_never_writes_or_runs_qa(tm
         def complete(self, system, prompt):
             self.calls += 1
             self.prompts.append((system, prompt))
-            if self.calls == 1:
-                return json.dumps({"tool": "list_files", "arguments": {"path": "."}})
-            if self.calls == 2:
-                return json.dumps({"tool": "read_file", "arguments": {"path": "model.py"}})
-            if self.calls == 3:
-                return json.dumps({"tool": "done", "arguments": {},
-                                   "summary": "model.py defines ACTIVE as False; no changes made."})
+            if "repository investigation planner" in system:
+                return json.dumps({"files": ["model.py"], "search_terms": [],
+                                   "questions": ["What state does model.py declare?"]})
+            if "senior technical investigator" in system:
+                return json.dumps({"response": (
+                    "## Conclusion\nThis repository has one inspected state module. In `model.py`, "
+                    "the `ACTIVE` flag is initialized to `False`, so the current default is inactive. "
+                    "The evidence does not show what changes that value at runtime or whether another "
+                    "module owns activation.\n\n## Unknowns\nNo other source module was present in the "
+                    "bounded inventory; inspect callers and configuration before drawing a wider conclusion."
+                )})
             return json.dumps({"approved": True, "findings": "Read-only analysis evidence is adequate."})
 
     model = ReadOnlyModel()
@@ -387,6 +391,11 @@ def test_analysis_only_run_stays_on_active_branch_and_never_writes_or_runs_qa(tm
 
     assert result["results"][0]["status"] == "completed", result
     assert graph.read_only_mode is True
+    assert "model.py" in result["report"]
+    assert "initialized to `False`" in result["report"]
+    checkpoint = database.latest_repository_checkpoint(str(repo.resolve()))
+    assert "ACTIVE" in checkpoint["continuation_context"]
+    assert "current default is inactive" in checkpoint["continuation_context"]
     assert git(repo, "rev-parse", "HEAD") == head_before
     assert git(repo, "status", "--porcelain") == status_before
     assert git(repo, "branch", "--show-current") == "main"
@@ -453,7 +462,7 @@ def test_employee_exception_persists_failed_status(tmp_path):
     model = Model()
     graph = WorkforceGraph(Director(model), model, ProjectConnector(config), database,
                            state / "worktrees", max_steps=3, max_revisions=0)
-    graph.invoke("Inspect")
+    graph.invoke("Create a brief project status note")
     task = database.list_tasks()[0]
     assert task.status == "failed"
     assert "inference unavailable" in task.error
