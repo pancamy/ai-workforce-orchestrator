@@ -135,6 +135,7 @@ def _arguments(operation: str, args: dict[str, Any]) -> dict[str, Any]:
         "git_diff": {"base"},
         "git_export_diff": {"base"},
         "pytest": {"target"},
+        "project_probe": {"profile", "cwd"},
     }
     if not isinstance(operation, str) or operation not in allowed:
         raise ValueError("operation is not allowlisted")
@@ -180,6 +181,13 @@ def _arguments(operation: str, args: dict[str, Any]) -> dict[str, Any]:
         return {"base": base}
     if operation == "pytest":
         return {"target": _safe_relative_path(args["target"], allow_dot=True)}
+    if operation == "project_probe":
+        profile = args["profile"]
+        if not isinstance(profile, str) or profile not in {
+            "python", "node", "go", "rust", "maven", "gradle", "dotnet", "php", "ruby", "cmake",
+        }:
+            raise ValueError("profile is not an allowlisted project runtime")
+        return {"profile": profile, "cwd": _safe_relative_path(args["cwd"], allow_dot=True)}
     return {}
 
 
@@ -541,7 +549,7 @@ def checkpath(value,dot=False):
     if any(p in ('','.','..') for p in parts) or any(p=='.git' or p.lower().startswith('.env') for p in parts): raise ValueError('unsafe operation path')
     if any(any(word in p.lower() for word in ('secret','credential','private','production','prod')) for p in parts): raise ValueError('protected operation path')
 def validate(op,args):
-    expected={'git_init':set(),'git_branch':{'branch'},'git_checkout':{'branch'},'git_branch_current':set(),'git_status':set(),'git_stage':{'paths'},'git_commit':{'message'},'git_head':set(),'git_diff':{'base'},'git_export_diff':{'base'},'pytest':{'target'}}
+    expected={'git_init':set(),'git_branch':{'branch'},'git_checkout':{'branch'},'git_branch_current':set(),'git_status':set(),'git_stage':{'paths'},'git_commit':{'message'},'git_head':set(),'git_diff':{'base'},'git_export_diff':{'base'},'pytest':{'target'},'project_probe':{'profile','cwd'}}
     if not isinstance(op,str) or op not in expected or set(args)!=expected[op]: raise ValueError('operation arguments invalid')
     if op=='git_branch' and (not isinstance(args['branch'],str) or not re.fullmatch(r'workforce/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}',args['branch'])): raise ValueError('branch invalid')
     if op=='git_checkout' and (not isinstance(args['branch'],str) or (args['branch']!='main' and not re.fullmatch(r'workforce/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}',args['branch']))): raise ValueError('branch invalid')
@@ -555,6 +563,9 @@ def validate(op,args):
         if not isinstance(message,str) or not message.strip() or any(c in message for c in '\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029\0') or len(message.encode('utf-8'))>2000: raise ValueError('commit message invalid')
     if op in ('git_diff','git_export_diff') and (not isinstance(args['base'],str) or not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})',args['base'])): raise ValueError('base hash invalid')
     if op=='pytest': checkpath(args['target'],True)
+    if op=='project_probe':
+        if args['profile'] not in ('python','node','go','rust','maven','gradle','dotnet','php','ruby','cmake'): raise ValueError('project profile invalid')
+        checkpath(args['cwd'],True)
 def extract(stream):
     files=total=dirs=0; seen=set(); kinds={}
     root='/workspace'
@@ -634,15 +645,31 @@ def command(op,args):
                 "if len(encoded)>60000: sys.stderr.write('export exceeds limit'); sys.exit(2)\n"
                 "print(encoded)\n")
         return ['python3','-c',script,args['base']]
+    if op=='project_probe':
+        profile=args['profile']
+        commands={
+            'python':['python3','-u','-m','pytest','-q','--tb=short','-p','no:cacheprovider'],
+            'node':['node','--test'],
+            'go':['go','test','-mod=readonly','./...'],
+            'rust':['cargo','test','--locked','--offline'],
+            'maven':['mvn','-o','-B','test'],
+            'gradle':['gradle','--offline','test','--no-daemon'],
+            'dotnet':['dotnet','test','--no-restore','--verbosity','minimal'],
+            'php':['phpunit'],
+            'ruby':['ruby','-Itest','-e',"tests=Dir.glob('test/**/*_test.rb') + Dir.glob('spec/**/*_spec.rb'); abort('no Ruby test files found') if tests.empty?; tests.each { |file| require File.expand_path(file) }"],
+            'cmake':['python3','-c',"import subprocess,sys\nsteps=[['cmake','-S','.','-B','/workspace/.workforce-build','-DBUILD_TESTING=ON'],['cmake','--build','/workspace/.workforce-build','--parallel','1'],['ctest','--test-dir','/workspace/.workforce-build','--output-on-failure']]\nfor command in steps:\n result=subprocess.run(command,check=False)\n if result.returncode: sys.exit(result.returncode)\n"],
+        }
+        return commands[profile]
     # Do not use Python -I here: pytest needs the task workspace on sys.path
     # to import top-level modules. The container has no host PYTHONPATH, user
     # site packages are disabled, the cwd is the private /workspace tmpfs, and
     # network access is disabled.
     if op=='pytest': return ['python3','-u','-m','pytest','-q','-p','no:cacheprovider','/workspace/'+args['target']]
     raise ValueError('operation is not allowlisted')
-def runchild(argv,timeout):
+def runchild(argv,timeout,cwd='/workspace'):
     env={'PATH':'/usr/local/bin:/usr/bin:/bin','HOME':'/tmp','LANG':'C.UTF-8','PYTHONNOUSERSITE':'1','PYTHONDONTWRITEBYTECODE':'1','GIT_CONFIG_NOSYSTEM':'1','GIT_CONFIG_GLOBAL':'/dev/null','GIT_TERMINAL_PROMPT':'0','GIT_AUTHOR_NAME':'Workforce','GIT_AUTHOR_EMAIL':'workforce@localhost','GIT_COMMITTER_NAME':'Workforce','GIT_COMMITTER_EMAIL':'workforce@localhost'}
-    p=subprocess.Popen(argv,cwd='/workspace',env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True,bufsize=0,shell=False)
+    env.update({'GOPROXY':'off','GOSUMDB':'off','CARGO_NET_OFFLINE':'true','npm_config_offline':'true','DOTNET_CLI_TELEMETRY_OPTOUT':'1'})
+    p=subprocess.Popen(argv,cwd=cwd,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True,bufsize=0,shell=False)
     sel=selectors.DefaultSelector(); captures={'out':bytearray(),'err':bytearray()}; cuts={'out':False,'err':False}; deadline=time.monotonic()+timeout; timed=False; drain_deadline=None
     for label,stream in (('out',p.stdout),('err',p.stderr)):
         os.set_blocking(stream.fileno(),False); sel.register(stream,selectors.EVENT_READ,label)
@@ -742,7 +769,11 @@ def main():
         with open('/out/out','wb'): pass
         with open('/out/err','wb'): pass
         phase='run'
-        code,timed,captures,cuts=runchild(command(request['operation'],request['args']),timeout)
+        working_directory='/workspace'
+        if request['operation']=='project_probe':
+            working_directory=os.path.join('/workspace',request['args']['cwd'])
+            if not os.path.isdir(working_directory): raise ValueError('project directory is unavailable')
+        code,timed,captures,cuts=runchild(command(request['operation'],request['args']),timeout,working_directory)
         if request['operation']=='git_init' and code==0 and not timed:
             code,timed,captures,cuts=runchild(
                 ['git','-c','core.hooksPath=/dev/null','-c','core.attributesFile=/dev/null',
@@ -751,7 +782,7 @@ def main():
                  'commit','--allow-empty','--quiet','-m','Workforce baseline snapshot'],timeout)
         out=redact(bytes(captures['out'])); err=redact(bytes(captures['err']))
         phase='export'
-        archive_size=export()
+        archive_size=0 if request['operation']=='project_probe' else export()
         meta={'exit_code':code,'timed_out':timed,'stdout_size':len(out),'stderr_size':len(err),'stdout_truncated':cuts['out'],'stderr_truncated':cuts['err'],'archive_size':archive_size}
     except BaseException as exc:
         err=redact((type(exc).__name__+' during '+phase+': sandbox operation failed').encode())
@@ -988,11 +1019,12 @@ def run_operation(
     timeout: float = _DEFAULT_TIMEOUT,
     **arguments: Any,
 ) -> SandboxResult:
-    """Run one fixed operation and atomically import its bounded workspace result.
+    """Run one fixed operation, importing workspace results only for workspace-mutating ops.
 
     ``workspace`` must be a private task checkout directly beneath a current-user
     owned mode-0700 directory. Only its task-local ``.git`` directory is eligible
-    for transfer; callers must never pass the source repository.
+    for transfer; callers must never pass the source repository. ``project_probe``
+    returns bounded output but deliberately discards all container-side changes.
     """
     _validate_image(image)
     limit = _validate_timeout(timeout)
@@ -1015,12 +1047,14 @@ def run_operation(
             raise SandboxWorkspaceError("Docker operation failed; original workspace was preserved")
         metadata, stdout, stderr, output_archive = _decode_response(result.stdout, truncated=result.stdout_truncated)
         if metadata["archive_size"] == 0:
-            detail = stderr.decode("utf-8", "replace").strip()
-            suffix = f": {detail}" if detail else ""
-            raise SandboxWorkspaceError(
-                "Container did not return a workspace archive; original workspace was preserved" + suffix
-            )
-        _swap_workspace(root, parent, output_archive)
+            if operation != "project_probe":
+                detail = stderr.decode("utf-8", "replace").strip()
+                suffix = f": {detail}" if detail else ""
+                raise SandboxWorkspaceError(
+                    "Container did not return a workspace archive; original workspace was preserved" + suffix
+                )
+        else:
+            _swap_workspace(root, parent, output_archive)
     except BaseException as exc:
         pending = exc
         raise

@@ -106,9 +106,18 @@ def _run_test_only_request(
     test_target: str | None,
 ) -> None:
     """Run only the fixed pytest operation; never plan or invoke a coding agent."""
+    warning = (
+        "HOST CODE EXECUTION: pytest will run project-controlled code directly on this machine "
+        "with your user privileges. Tests may change repository files, access files or credentials "
+        "available to your account, use the network, or start processes. Workforce will not roll back "
+        "these effects."
+    )
     if not config.allow_tests:
-        console.print("[red]Test execution is disabled; explicitly enable allow_tests first.[/red]")
-        raise typer.Exit(1)
+        warning += " allow_tests is disabled; y approves only this invocation and does not change configuration."
+    console.print(warning, markup=False)
+    if not typer.confirm("Allow the requested test run directly on the host?", default=False):
+        console.print("Test execution was not approved; no workflow run was created.")
+        return
     conversation_thread = thread or db.create_conversation(str(project.resolve()))
     try:
         run_state, owner_token = db.acquire_run(objective)
@@ -126,8 +135,7 @@ def _run_test_only_request(
                                  intent=IntentCategory.TESTING.value, run_id=run_state.id)
         user_saved = True
         console.print(f"Run ID: {run_state.id}")
-        console.print("TEST-ONLY HOST EXECUTION: pytest will execute repository code with your user privileges. "
-                      "Workforce will not plan or modify source files.", markup=False)
+        console.print("TEST-ONLY HOST EXECUTION: Workforce will not plan or modify source files.", markup=False)
         checkout = DirectCheckoutBranches(project, create_branch=False)
         checkout.preflight()
         execution = checkout.executor
@@ -473,6 +481,13 @@ def run(
         "--sandbox",
         help="Opt into a disposable Docker snapshot instead of the default active checkout.",
     ),
+    dynamic_analysis: bool = typer.Option(
+        False,
+        "--dynamic-analysis",
+          help=("Run detected project tests during investigation. With --sandbox they run in disposable "
+              "network-disabled copies; without --sandbox, require allow_tests=true and explicit y/n "
+              "confirmation before host execution."),
+    ),
     direct_timeout: int = typer.Option(
         600,
         "--direct-timeout",
@@ -515,6 +530,11 @@ def run(
     if resume_checkpoint is not None and not direct_checkout:
         console.print("[red]--resume-checkpoint requires --direct-checkout.[/red]")
         raise typer.Exit(2)
+    if dynamic_analysis and not sandbox_mode and not direct_checkout:
+        raise typer.BadParameter(
+            "Choose --sandbox for isolated dynamic tests or the configured active checkout "
+            "(default/--direct-checkout) for explicitly confirmed host tests"
+        )
     if sandbox_mode:
         try:
             isolation.require_isolated_execution(config.sandbox_image)
@@ -537,6 +557,24 @@ def run(
     intelligence = ConversationalIntelligence(run_model)
     classification = intelligence.classify(objective, conversation_context)
     intent = classification.category
+    if dynamic_analysis and not intelligence.is_investigative(intent):
+        raise typer.BadParameter("--dynamic-analysis is only available for repository investigation requests")
+    dynamic_analysis_host = dynamic_analysis and not sandbox_mode
+    if dynamic_analysis_host:
+        require_project(config)
+        if not config.allow_tests:
+            console.print("[red]Host dynamic analysis requires allow_tests=true in Workforce configuration.[/red]")
+            raise typer.Exit(1)
+        console.print(
+            "HOST CODE EXECUTION WARNING: detected project tests will run in the configured repository "
+            "with your user privileges and inherited environment. They may change files, use credentials, "
+            "access the network, or start processes. Workforce will not sandbox or automatically roll back "
+            "these effects.",
+            markup=False,
+        )
+        if not typer.confirm("Allow these project tests to run directly on the host?", default=False):
+            console.print("Dynamic tests were not run; no workflow was started.")
+            return
     if intelligence.is_conversational(intent):
         if thread is None:
             thread = db.create_conversation(project_scope)
@@ -638,6 +676,8 @@ def run(
         graph.project_learning_enabled = config.project_learning_enabled
         graph.max_consultations_per_task = config.max_consultations_per_task
         graph.requested_read_only_mode = read_only_request
+        graph.dynamic_analysis = dynamic_analysis
+        graph.dynamic_analysis_host = dynamic_analysis_host
         graph.conversation_context = conversation_context
         if checkpoint_record is not None:
             if resume_checkpoint is not None:

@@ -56,6 +56,8 @@ class WorkforceGraph:
         self.direct_test_target: str | None = None
         self.read_only_mode = False
         self.requested_read_only_mode: bool | None = None
+        self.dynamic_analysis = False
+        self.dynamic_analysis_host = False
         self.conversation_context = ""
         self.resume_context: str | None = None
         self.resume_checkpoint: dict[str, Any] | None = None
@@ -453,6 +455,9 @@ class WorkforceGraph:
             investigator = (
                 RepositoryInvestigator(
                     self.model, tools, self.progress_callback, self._check_cancelled,
+                    dynamic_analysis=self.dynamic_analysis,
+                    dynamic_analysis_host=self.dynamic_analysis_host,
+                    dynamic_timeout=self.connector.config.command_timeout_seconds,
                 )
                 if self.read_only_mode and task.role == "software_architect" else None
             )

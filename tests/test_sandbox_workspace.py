@@ -267,6 +267,71 @@ def test_checkout_and_branch_name_are_allowlisted():
     assert sandbox._arguments("git_export_diff", {"base": base}) == {"base": base}
 
 
+def test_project_probe_profiles_are_fixed_and_cwd_is_bounded():
+    args = sandbox._arguments("project_probe", {"profile": "python", "cwd": "packages/app"})
+
+    assert args == {"profile": "python", "cwd": "packages/app"}
+    assert sandbox._arguments("project_probe", {"profile": "go", "cwd": "."}) == {
+        "profile": "go", "cwd": ".",
+    }
+    assert sandbox._SUPERVISOR.count("project_probe") >= 3
+
+
+def test_project_probe_discards_container_workspace_mutations(monkeypatch, tmp_path):
+    workspace = setup_workspace(tmp_path)
+    metadata = json.dumps({
+        "exit_code": 0, "timed_out": False, "stdout_size": 9, "stderr_size": 0,
+        "stdout_truncated": False, "stderr_truncated": False, "archive_size": 0,
+    }, separators=(",", ":")).encode()
+    payload = len(metadata).to_bytes(4, "big") + metadata + b"2 passed\n"
+    mock_docker(monkeypatch, payload)
+
+    result = sandbox.run_operation(workspace, IMAGE, "project_probe", profile="python", cwd=".")
+
+    assert result.exit_code == 0
+    assert result.stdout == b"2 passed\n"
+    assert (workspace / "main.py").read_text(encoding="utf-8") == "original\n"
+    assert not (workspace / "created_by_test.txt").exists()
+
+
+@pytest.mark.parametrize("args", [
+    {"profile": "python; touch /tmp/pwned", "cwd": "."},
+    {"profile": ["python"], "cwd": "."},
+    {"profile": "unknown", "cwd": "."},
+    {"profile": "python", "cwd": "../../outside"},
+    {"profile": "python", "cwd": ".env"},
+    {"profile": "python", "cwd": ".", "argv": ["sh", "-c", "unsafe"]},
+])
+def test_project_probe_rejects_untrusted_profile_or_command_arguments(monkeypatch, args):
+    monkeypatch.setattr(sandbox, "_invoke", lambda *a, **k: pytest.fail("Docker must not run"))
+
+    with pytest.raises(ValueError):
+        sandbox.run_operation("unused", IMAGE, "project_probe", **args)
+
+
+@pytest.mark.parametrize(("profile", "expected"), [
+    ("python", ["python3", "-u", "-m", "pytest", "-q", "--tb=short", "-p", "no:cacheprovider"]),
+    ("node", ["node", "--test"]),
+    ("go", ["go", "test", "-mod=readonly", "./..."]),
+    ("rust", ["cargo", "test", "--locked", "--offline"]),
+    ("maven", ["mvn", "-o", "-B", "test"]),
+    ("gradle", ["gradle", "--offline", "test", "--no-daemon"]),
+    ("dotnet", ["dotnet", "test", "--no-restore", "--verbosity", "minimal"]),
+    ("php", ["phpunit"]),
+    ("ruby", ["ruby", "-Itest", "-e", "tests=Dir.glob('test/**/*_test.rb') + Dir.glob('spec/**/*_spec.rb'); abort('no Ruby test files found') if tests.empty?; tests.each { |file| require File.expand_path(file) }"]),
+])
+def test_project_probe_maps_only_to_known_runtime_commands(profile, expected):
+    assert f"'{profile}':" in sandbox._SUPERVISOR
+    assert all(argument in sandbox._SUPERVISOR for argument in expected)
+
+
+def test_cmake_probe_uses_fixed_bounded_build_and_ctest_steps():
+    supervisor = sandbox._SUPERVISOR
+    assert "['cmake','-S','.','-B','/workspace/.workforce-build','-DBUILD_TESTING=ON']" in supervisor
+    assert "['cmake','--build','/workspace/.workforce-build','--parallel','1']" in supervisor
+    assert "['ctest','--test-dir','/workspace/.workforce-build','--output-on-failure']" in supervisor
+
+
 def test_inspected_image_volumes_fail_closed(monkeypatch, tmp_path):
     workspace = setup_workspace(tmp_path)
     calls = []

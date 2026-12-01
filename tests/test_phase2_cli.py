@@ -588,7 +588,7 @@ def test_testing_intent_runs_only_pytest_and_persists_evidence(setup_cli, monkey
             pytest.fail("Test-only request must not invoke a coding workflow")
 
     monkeypatch.setattr(cli, "WorkforceGraph", ForbiddenGraph)
-    result = runner.invoke(cli.app, ["run", "Jalankan seluruh testing."])
+    result = runner.invoke(cli.app, ["run", "Jalankan seluruh testing."], input="y\n")
 
     assert result.exit_code == 0, result.output
     assert "2 pengujian lulus" in result.output
@@ -599,7 +599,42 @@ def test_testing_intent_runs_only_pytest_and_persists_evidence(setup_cli, monkey
     assert not db.list_tasks()
 
 
-def test_testing_intent_respects_allow_tests_without_acquiring_run(setup_cli, monkeypatch):
+def test_testing_intent_can_be_approved_once_without_persistently_enabling_allow_tests(setup_cli, monkeypatch):
+    runner, config, path = setup_cli
+    config.allow_tests = False
+    operations = []
+
+    class Model(ReadyModel):
+        def complete(self, system, prompt):
+            if "Classify the user's latest intent" in system:
+                return '{"category":"TESTING","confidence":0.99}'
+            return '{"response":"Test result recorded."}'
+
+    class Executor:
+        def run(self, workspace, operation, **arguments):
+            operations.append((workspace, operation, arguments))
+            from types import SimpleNamespace
+            return SimpleNamespace(stdout=b"2 passed", stderr=b"", exit_code=0, timed_out=False)
+
+    class Checkout:
+        def __init__(self, repository, **kwargs):
+            self.executor = Executor()
+
+        def preflight(self):
+            return None
+
+    monkeypatch.setattr(cli, "DirectCheckoutBranches", Checkout)
+    monkeypatch.setattr(cli, "services", lambda: (config, Database(path), Model()))
+    result = runner.invoke(cli.app, ["run", "Jalankan seluruh testing."], input="y\n")
+
+    assert result.exit_code == 0, result.output
+    assert "allow_tests is disabled" in result.output
+    assert operations == [(config.project_path, "pytest", {"target": "."})]
+    assert config.allow_tests is False
+    assert Database(path).latest_run().status == WorkflowStatus.COMPLETED
+
+
+def test_declining_test_only_host_execution_creates_no_run(setup_cli, monkeypatch):
     runner, config, path = setup_cli
     config.allow_tests = False
 
@@ -608,11 +643,129 @@ def test_testing_intent_respects_allow_tests_without_acquiring_run(setup_cli, mo
             return '{"category":"TESTING","confidence":0.99}'
 
     monkeypatch.setattr(cli, "services", lambda: (config, Database(path), Model()))
-    result = runner.invoke(cli.app, ["run", "Jalankan seluruh testing."])
+    result = runner.invoke(cli.app, ["run", "Jalankan seluruh testing."], input="n\n")
+
+    assert result.exit_code == 0, result.output
+    assert "no workflow run was created" in result.output
+    assert Database(path).latest_run() is None
+    assert not Database(path).list_tasks()
+
+
+def test_testing_intent_still_requires_explicit_confirmation_when_allow_tests_enabled(setup_cli, monkeypatch):
+    runner, config, path = setup_cli
+    config.allow_tests = True
+
+    class Model(ReadyModel):
+        def complete(self, system, prompt):
+            return '{"category":"TESTING","confidence":0.99}'
+
+    monkeypatch.setattr(cli, "services", lambda: (config, Database(path), Model()))
+    result = runner.invoke(cli.app, ["run", "Jalankan seluruh testing."], input="n\n")
+
+    assert result.exit_code == 0
+    assert "Test execution was not approved" in result.output
+    assert Database(path).latest_run() is None
+
+
+def test_host_dynamic_analysis_requires_allow_tests_permission(setup_cli, monkeypatch):
+    runner, config, path = setup_cli
+    config.allow_tests = False
+
+    class Model(ReadyModel):
+        def complete(self, system, prompt):
+            if "Classify the user's latest intent" in system:
+                return '{"category":"CODE_INVESTIGATION","confidence":0.99}'
+            pytest.fail("Host dynamic analysis must be blocked by allow_tests before investigation")
+
+    monkeypatch.setattr(cli, "services", lambda: (config, Database(path), Model()))
+    result = runner.invoke(cli.app, [
+        "run", "Pelajari arsitektur", "--dynamic-analysis", "--new-conversation",
+    ])
 
     assert result.exit_code == 1
-    assert "allow_tests" in result.output
+    assert "allow_tests=true" in result.output
     assert Database(path).latest_run() is None
+
+
+def test_dynamic_analysis_is_limited_to_investigation_and_passed_to_graph(setup_cli, monkeypatch):
+    runner, config, path = setup_cli
+    observed = []
+
+    class Model(ReadyModel):
+        def complete(self, system, prompt):
+            if "Classify the user's latest intent" in system:
+                return '{"category":"CODE_INVESTIGATION","confidence":0.99}'
+            return '{"category":"CODE_IMPLEMENTATION","confidence":0.99}'
+
+    class Graph:
+        def __init__(self, *args):
+            self.dynamic_analysis = False
+            observed.append(self)
+
+        def invoke(self, objective):
+            return {"results": [{"status": "completed"}], "report": "investigated"}
+
+    monkeypatch.setattr(cli, "services", lambda: (config, Database(path), Model()))
+    monkeypatch.setattr(cli, "WorkforceGraph", Graph)
+
+    result = runner.invoke(cli.app, ["run", "Pelajari arsitektur", "--sandbox", "--dynamic-analysis"])
+
+    assert result.exit_code == 0, result.output
+    assert observed[-1].dynamic_analysis is True
+    rejected = runner.invoke(cli.app, [
+        "run", "Implementasikan perubahan", "--sandbox", "--dynamic-analysis",
+    ])
+    assert rejected.exit_code == 2
+    assert "dynamic-analysis" in rejected.output
+
+
+def test_dynamic_analysis_host_mode_rejects_non_checkout_workflow_modes(setup_cli):
+    runner, _, path = setup_cli
+
+    result = runner.invoke(cli.app, [
+        "run", "Pelajari arsitektur", "--publish-branch", "--dynamic-analysis",
+    ])
+
+    assert result.exit_code == 2
+    assert "--direct-checkout" in result.output
+    assert Database(path).latest_run() is None
+
+
+def test_direct_host_dynamic_analysis_requires_explicit_y_confirmation(setup_cli, monkeypatch):
+    runner, config, path = setup_cli
+    observed = []
+
+    class Model(ReadyModel):
+        def complete(self, system, prompt):
+            if "Classify the user's latest intent" in system:
+                return '{"category":"CODE_INVESTIGATION","confidence":0.99}'
+            return '{"response":"The repository was inspected in main.py and src/app.py."}'
+
+    class Graph:
+        def __init__(self, *args):
+            self.dynamic_analysis = False
+            self.dynamic_analysis_host = False
+            observed.append(self)
+
+        def invoke(self, objective):
+            return {"results": [{"status": "completed"}], "report": "host probe complete"}
+
+    monkeypatch.setattr(cli, "services", lambda: (config, Database(path), Model()))
+    monkeypatch.setattr(cli, "WorkforceGraph", Graph)
+
+    denied = runner.invoke(cli.app, ["run", "Pelajari arsitektur", "--dynamic-analysis"], input="n\n")
+
+    assert denied.exit_code == 0, denied.output
+    assert "HOST CODE EXECUTION WARNING" in denied.output
+    assert not observed
+    assert Database(path).latest_run() is None
+
+    approved = runner.invoke(cli.app, ["run", "Pelajari arsitektur", "--dynamic-analysis"], input="y\n")
+
+    assert approved.exit_code == 0, approved.output
+    assert observed[-1].dynamic_analysis is True
+    assert observed[-1].dynamic_analysis_host is True
+    assert "HOST CODE EXECUTION WARNING" in approved.output
 
 
 def test_repository_checkpoint_list_and_resume_context(setup_cli, monkeypatch):

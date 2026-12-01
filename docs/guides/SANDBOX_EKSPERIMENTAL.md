@@ -34,6 +34,24 @@ Gunakan Docker Desktop yang berjalan. Dockerfile menggunakan base Python yang di
 
 	Image ID tidak dikirim ke registry dan `--pull=never` mencegah runtime pull. `start`, `health`, dan workflow memeriksa image/runtime. Konfigurasi `project_path` serta `allow_write`, `allow_git`, `allow_tests` tetap harus dipilih eksplisit. Jangan arahkan ke StockMindAI.
 
+## Dynamic analysis: sandbox atau host
+
+Pilihan yang direkomendasikan tetap:
+
+```sh
+workforce run "Pelajari arsitektur proyek" --sandbox --dynamic-analysis
+```
+
+Untuk repository yang **sepenuhnya dipercaya**, host langsung juga tersedia:
+
+```sh
+workforce run "Pelajari arsitektur proyek" --direct-checkout --dynamic-analysis
+```
+
+Host mode memerlukan `allow_tests=true`. Tepat sebelum probe, Workforce menampilkan peringatan dan meminta konfirmasi interaktif `y/n`; jawaban `n` atau sesi tanpa terminal interaktif tidak menjalankan tes. Jawaban `y` mengizinkan profile test tetap berjalan dengan akun pengguna dan environment terminal saat ini, tanpa shell buatan model. **Ini bukan sandbox**: kode tes dapat menulis file, membaca credential yang dapat diakses akun, memakai jaringan, atau membuat proses. Workforce melaporkan perubahan status Git yang terdeteksi, tetapi tidak mengembalikan atau menghapus perubahan host. Jangan gunakan pada repository tidak dipercaya, sensitif, atau produksi.
+
+Profile yang dideteksi meliputi Python, Node, Go, Rust, Maven, Gradle, .NET, PHP, Ruby, dan CMake. Maksimal empat profile dijalankan per invocation; profile lain dilaporkan sebagai deferred. Sandbox mode tetap menggunakan salinan sementara tanpa jaringan. Host mode menguji working tree langsung dan hanya boleh digunakan setelah pengguna menyetujui risikonya.
+
 ## Batas isolasi saat ini
 
 - Source repository tidak pernah dipasang ke container. Backend menyalin file biasa, mengabaikan `.git` sumber dan path sensitif, menolak symlink/hardlink/special file, membatasi ukuran, lalu mengirim arsip melalui stdin ke tmpfs container. Git repository baru dibuat di copy. Hasil dikembalikan sebagai arsip yang divalidasi lalu ditukar atomik dengan snapshot private.

@@ -1,4 +1,7 @@
 import json
+import subprocess
+import sys
+from types import SimpleNamespace
 
 from workforce.investigation import RepositoryInvestigator
 from workforce.schemas import Task, ToolResult
@@ -153,6 +156,153 @@ def test_inventory_traverses_multiple_packages_and_architecture_layers():
         assert path in inventory
 
 
+def test_dynamic_profile_detection_supports_multiple_project_ecosystems():
+    inventory = [
+        "pyproject.toml", "frontend/package.json", "services/pricer/go.mod",
+        "engine/Cargo.toml", "service/pom.xml", "desktop/build.gradle.kts",
+        "api/Stock.Api.csproj", "web/composer.json", "worker/Gemfile", "native/CMakeLists.txt",
+    ]
+
+    profiles = RepositoryInvestigator._dynamic_profiles(inventory)
+
+    assert {(profile, cwd) for profile, cwd, _ in profiles} == {
+        ("python", "."), ("node", "frontend"), ("go", "services/pricer"),
+        ("rust", "engine"), ("maven", "service"), ("gradle", "desktop"),
+        ("dotnet", "api"), ("php", "web"), ("ruby", "worker"), ("cmake", "native"),
+    }
+
+
+def test_dynamic_probes_run_on_a_temporary_copy_and_leave_project_unchanged(tmp_path):
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "pyproject.toml").write_text("[project]\nname='sample'\n", encoding="utf-8")
+    (root / "test_runtime.py").write_text("def test_runtime(): pass\n", encoding="utf-8")
+    parent = tmp_path / "private-worktrees"
+    parent.mkdir(mode=0o700)
+    parent.chmod(0o700)
+    calls = []
+
+    class Sandbox:
+        def run(self, workspace, operation, **arguments):
+            calls.append((workspace, operation, arguments))
+            assert operation == "project_probe"
+            assert workspace != root
+            (workspace / "created_by_test.txt").write_text("discard me", encoding="utf-8")
+            return SimpleNamespace(
+                stdout=b"2 passed", stderr=b"", exit_code=0, timed_out=False,
+                cleanup_error=None, stdout_truncated=False, stderr_truncated=False,
+            )
+
+    tools = SimpleNamespace(root=root, sandbox=Sandbox())
+    investigator = RepositoryInvestigator(InvestigationModel(), tools, dynamic_analysis=True)
+    actions = []
+
+    findings = investigator._run_dynamic_probes(actions, ["pyproject.toml", "test_runtime.py"])
+
+    assert len(calls) == 1
+    assert calls[0][2] == {"profile": "python", "cwd": "."}
+    assert "passed" in findings[0] and "changes were discarded" in findings[0]
+    assert not (root / "created_by_test.txt").exists()
+    assert list(parent.iterdir()) == []
+
+
+def test_approved_host_probe_runs_in_project_environment_and_reports_changes(tmp_path, monkeypatch):
+    root = tmp_path / "trusted-project"
+    root.mkdir()
+    (root / "pyproject.toml").write_text("[project]\nname='trusted-project'\n", encoding="utf-8")
+    test_file = root / "test_host_probe.py"
+    test_file.write_text(
+        "from pathlib import Path\n"
+        "def test_probe_writes_marker():\n"
+        "    Path('probe-marker.txt').write_text('host test ran')\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.name", "Workforce Test"], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.email", "test@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(root), "add", "pyproject.toml", "test_host_probe.py"], check=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "test fixture"], check=True)
+
+    tools = SimpleNamespace(root=root, sandbox=None, direct_executor=object())
+    investigator = RepositoryInvestigator(
+        InvestigationModel(), tools, dynamic_analysis=True, dynamic_analysis_host=True,
+        dynamic_timeout=30,
+    )
+    monkeypatch.setattr(
+        RepositoryInvestigator,
+        "_host_probe_commands",
+        staticmethod(lambda profile, project: [[
+            sys.executable, "-c",
+            "from pathlib import Path; Path('probe-marker.txt').write_text('host test ran')",
+        ]]),
+    )
+
+    findings = investigator._run_dynamic_probes([], ["pyproject.toml", "test_host_probe.py"])
+
+    assert "python dynamic test probe" in findings[0]
+    assert "passed" in findings[0]
+    assert "execution=host" in findings[0]
+    assert "probe-marker.txt" in findings[0]
+    assert (root / "probe-marker.txt").read_text(encoding="utf-8") == "host test ran"
+
+
+def test_dynamic_probe_failure_report_keeps_collection_error_cause(tmp_path):
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "pyproject.toml").write_text("[project]\nname='sample'\n", encoding="utf-8")
+    parent = tmp_path / "private-worktrees"
+    parent.mkdir(mode=0o700)
+    parent.chmod(0o700)
+
+    class Sandbox:
+        def run(self, workspace, operation, **arguments):
+            return SimpleNamespace(
+                stdout=b"ImportError: missing test dependency\n" + b"ERROR tests/test_x.py\n" * 100,
+                stderr=b"", exit_code=2, timed_out=False, cleanup_error=None,
+                stdout_truncated=True, stderr_truncated=False,
+            )
+
+    actions = []
+    investigator = RepositoryInvestigator(
+        InvestigationModel(), SimpleNamespace(root=root, sandbox=Sandbox()), dynamic_analysis=True,
+    )
+    findings = investigator._run_dynamic_probes(actions, ["pyproject.toml"])
+
+    assert "failed; exit=2" in findings[0]
+    assert "ImportError: missing test dependency" in findings[0]
+    assert "stdout_truncated=True" in findings[0]
+    assert not list(parent.iterdir())
+
+
+def test_dynamic_output_summary_prioritizes_import_root_cause():
+    output = "ERROR collecting tests/test_1.py\n" * 20
+    output += "E   ModuleNotFoundError: No module named 'trading_engine.stock.analysis'\n"
+    output += "! 20 errors during collection"
+
+    summary = RepositoryInvestigator._dynamic_output_summary(output)
+
+    assert "ModuleNotFoundError" in summary
+    assert "trading_engine.stock.analysis" in summary
+    assert "ERROR collecting tests/test_1.py" in summary
+
+
+def test_synthesis_must_acknowledge_dynamic_failures():
+    dynamic_findings = [
+        ("python dynamic test probe (pyproject.toml, cwd=.) failed; exit=2; "
+         "changes were discarded. Output: ImportError: package dependency unavailable")
+    ]
+
+    assert not RepositoryInvestigator._response_covers_dynamic(
+        "The inspected architecture links main.py with src/app.py and src/data.py; flow details remain unknown.",
+        dynamic_findings,
+    )
+    assert RepositoryInvestigator._response_covers_dynamic(
+        "Pemeriksaan dinamis Python gagal saat collection: ImportError: package dependency unavailable. "
+        "Probe dijalankan dari pyproject.toml dan source utama berada di main.py dan src/app.py.",
+        dynamic_findings,
+    )
+
+
 def test_investigator_rejects_plan_paths_outside_observed_safe_inventory():
     tools = FakeTools()
     model = InvestigationModel(planned_files=["../../outside.py", "data/private.yaml", "src/app.py"])
@@ -179,7 +329,7 @@ def test_investigator_retries_ungrounded_synthesis_then_returns_cited_partial_ma
     assert "Dari file yang benar-benar saya baca" in result.summary
     assert "src/app.py" in result.summary
     assert "src/data.py" in result.summary
-    assert "aplikasi serta tes tidak dijalankan" in result.summary
+    assert "Aplikasi dan tes tidak dijalankan" in result.summary
     assert sum("senior technical investigator" in system for system, _ in model.calls) == 2
 
 
@@ -342,6 +492,22 @@ def test_evidence_fallback_names_inspected_architecture_layers():
                  "src/engine/database/store.py", "src/engine/risk/limits.py",
                  "src/engine/backtesting/run.py"):
         assert path in summary
+
+
+def test_fallback_does_not_claim_dynamic_tests_were_skipped_after_probe_attempt():
+    files = [
+        ("main.py", "def main():\n    run_app()\n"),
+        ("src/app.py", "def run_app():\n    return True\n"),
+        ("src/data.py", "def load():\n    return []\n"),
+    ]
+    summary = RepositoryInvestigator._evidence_fallback(
+        "Pelajari aplikasi", files, RepositoryInvestigator._static_python_analysis(files),
+        ["python dynamic test probe (pyproject.toml) failed; exit=2; ImportError: missing test dependency"],
+    )
+
+    assert "Probe test dinamis telah dicoba" in summary
+    assert "tes tidak dijalankan" not in summary
+    assert "ImportError: missing test dependency" in summary
 
 
 def test_evidence_fallback_reports_declared_runtime_and_dependencies():

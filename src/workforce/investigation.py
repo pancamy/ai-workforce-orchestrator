@@ -3,22 +3,32 @@ from __future__ import annotations
 import ast
 import builtins
 import logging
+import os
 import re
+import selectors
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
 import tomllib
 from collections import deque
 from collections.abc import Callable
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 from typing import Any
 
 from workforce.llm import ModelProvider, parse_json_response
 from workforce.schemas import AgentResult, Task
 from workforce.tools import WorkspaceTools
+from workforce.workspace_snapshot import snapshot_workspace
 
 _LOGGER = logging.getLogger(__name__)
 _ALLOWED_SUFFIXES = {
     ".py", ".md", ".toml", ".ini", ".cfg", ".yaml", ".yml", ".ts", ".tsx", ".js", ".jsx",
     ".java", ".go", ".rs", ".cs", ".sql", ".sh", ".xml", ".gradle", ".kt", ".swift",
-    ".c", ".h", ".cpp", ".hpp",
+    ".c", ".h", ".cpp", ".hpp", ".json", ".txt", ".csproj", ".sln", ".kts", ".mod", ".php", ".rb",
 }
 _PROTECTED_SEGMENTS = {
     ".git", ".workforce", ".venv", "venv", "env", "node_modules", "__pycache__",
@@ -39,6 +49,11 @@ _MAX_STATIC_FACTS_CHARS = 7_000
 _MIN_EVIDENCE_FILES = 8
 _MAX_AST_SOURCE_CHARS = 250_000
 _MAX_TEST_NODES = 30
+_MAX_DYNAMIC_PROFILES = 4
+_MAX_DYNAMIC_OUTPUT = 64 * 1024
+_PROFILE_ORDER = {name: index for index, name in enumerate(
+    ("python", "node", "go", "rust", "maven", "gradle", "dotnet", "php", "ruby", "cmake"),
+)}
 _NON_ARCHITECTURAL_CALLS = {
     "field_validator", "model_validator", "mapped_column", "Column", "relationship",
     "String", "Text", "Integer", "BigInteger", "DateTime", "Float", "Boolean",
@@ -52,11 +67,16 @@ class RepositoryInvestigator:
 
     def __init__(self, model: ModelProvider, tools: WorkspaceTools,
                  progress_callback: Callable[[dict[str, Any]], None] | None = None,
-                 cancellation_check: Callable[[], None] | None = None):
+                 cancellation_check: Callable[[], None] | None = None,
+                 dynamic_analysis: bool = False, dynamic_analysis_host: bool = False,
+                 dynamic_timeout: int = 120):
         self.model = model
         self.tools = tools
         self.progress_callback = progress_callback
         self.cancellation_check = cancellation_check
+        self.dynamic_analysis = dynamic_analysis
+        self.dynamic_analysis_host = dynamic_analysis_host
+        self.dynamic_timeout = max(1, min(int(dynamic_timeout), 900))
 
     def _notify(self, event: str, **details: Any) -> None:
         if self.progress_callback is not None:
@@ -89,7 +109,8 @@ class RepositoryInvestigator:
                 or any(part in {"", ".", ".."} or part.casefold() in _PROTECTED_SEGMENTS
                        for part in path.parts)):
             return False
-        return path.suffix.casefold() in _ALLOWED_SUFFIXES
+        return (path.suffix.casefold() in _ALLOWED_SUFFIXES
+            or path.name.casefold() in {"gemfile", "rakefile", "makefile"})
 
     @classmethod
     def _parse_paths(cls, output: str) -> list[str]:
@@ -187,6 +208,274 @@ class RepositoryInvestigator:
 
         unique = list(dict.fromkeys(path for path in files if self._safe_source_path(path)))
         return unique[:_MAX_INVENTORY_FILES], source_roots
+
+    @staticmethod
+    def _dynamic_profiles(inventory: list[str]) -> list[tuple[str, str, str]]:
+        """Detect known project manifests; never infer or accept an arbitrary command."""
+        manifests = {
+            "python": {"pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "pytest.ini"},
+            "node": {"package.json"},
+            "go": {"go.mod"},
+            "rust": {"cargo.toml"},
+            "maven": {"pom.xml"},
+            "gradle": {"build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"},
+            "dotnet": {".sln"},
+            "php": {"composer.json"},
+            "ruby": {"gemfile", "rakefile"},
+            "cmake": {"cmakelists.txt"},
+        }
+        detected: dict[tuple[str, str], str] = {}
+        for path in inventory:
+            basename = PurePosixPath(path).name.casefold()
+            profile = next((name for name, names in manifests.items()
+                            if basename in names
+                            or name == "dotnet" and basename.endswith(".csproj")), None)
+            if profile is None:
+                continue
+            cwd = PurePosixPath(path).parent.as_posix()
+            if cwd == ".":
+                cwd = "."
+            key = (profile, cwd)
+            detected.setdefault(key, path)
+        ordered = sorted(detected.items(), key=lambda item: (
+            _PROFILE_ORDER[item[0][0]], item[0][1].count("/"), item[0][1],
+        ))
+        return [(profile, cwd, manifest) for (profile, cwd), manifest in ordered]
+
+    @staticmethod
+    def _host_probe_commands(profile: str, root: Path) -> list[list[str]]:
+        """Return fixed, shell-free test commands for an explicitly approved host run."""
+        project_python = next((candidate for candidate in (
+            root / ".venv" / "bin" / "python", root / "venv" / "bin" / "python",
+            root / ".venv" / "Scripts" / "python.exe", root / "venv" / "Scripts" / "python.exe",
+        ) if candidate.is_file()), None)
+        python = str(project_python) if project_python else (shutil.which("python3") or sys.executable)
+        commands = {
+            "python": [[python, "-m", "pytest", "-q", "--tb=short", "-p", "no:cacheprovider"]],
+            "node": [[shutil.which("node") or "node", "--test"]],
+            "go": [[shutil.which("go") or "go", "test", "./..."]],
+            "rust": [[shutil.which("cargo") or "cargo", "test", "--locked"]],
+            "maven": [[shutil.which("mvn") or "mvn", "-B", "test"]],
+            "gradle": [[shutil.which("gradle") or "gradle", "test", "--no-daemon"]],
+            "dotnet": [[shutil.which("dotnet") or "dotnet", "test", "--verbosity", "minimal"]],
+            "php": [[shutil.which("phpunit") or "phpunit"]],
+            "ruby": [[shutil.which("ruby") or "ruby", "-Itest", "-e",
+                      ("tests=Dir.glob('test/**/*_test.rb') + Dir.glob('spec/**/*_spec.rb'); "
+                       "abort('no Ruby test files found') if tests.empty?; "
+                       "tests.each { |file| require File.expand_path(file) }")]],
+        }
+        if profile == "cmake":
+            script = (
+                "import subprocess,sys\n"
+                "steps=[['cmake','-S','.','-B',sys.argv[1],'-DBUILD_TESTING=ON'],"
+                "['cmake','--build',sys.argv[1],'--parallel','1'],"
+                "['ctest','--test-dir',sys.argv[1],'--output-on-failure']]\n"
+                "for command in steps:\n"
+                " result=subprocess.run(command,check=False)\n"
+                " if result.returncode: sys.exit(result.returncode)\n"
+            )
+            return [[python, "-c", script, "<temporary-cmake-build-dir>"]]
+        if profile not in commands:
+            raise ValueError(f"Unsupported host dynamic test profile: {profile}")
+        return commands[profile]
+
+    def _run_host_command(self, argv: list[str], cwd: Path) -> tuple[int | None, bool, bytes, bytes, bool, bool]:
+        """Run one fixed argv with inherited user environment and bounded captured output."""
+        process = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            env=os.environ.copy(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            shell=False,
+        )
+        assert process.stdout is not None and process.stderr is not None
+        selector = selectors.DefaultSelector()
+        streams = {"stdout": bytearray(), "stderr": bytearray()}
+        truncated = {"stdout": False, "stderr": False}
+        for label, stream in (("stdout", process.stdout), ("stderr", process.stderr)):
+            os.set_blocking(stream.fileno(), False)
+            selector.register(stream, selectors.EVENT_READ, label)
+        deadline = time.monotonic() + self.dynamic_timeout
+        timed_out = False
+        drain_deadline: float | None = None
+        try:
+            while selector.get_map() or process.poll() is None:
+                now = time.monotonic()
+                if not timed_out and now >= deadline:
+                    timed_out = True
+                    drain_deadline = now + 2.0
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                if timed_out and drain_deadline is not None and now >= drain_deadline:
+                    break
+                wait = (min(deadline - now, 0.1) if not timed_out else
+                        min((drain_deadline or now) - now, 0.1))
+                for key, _ in selector.select(max(0.0, wait)):
+                    stream, label = key.fileobj, key.data
+                    try:
+                        chunk = os.read(stream.fileno(), 16_384)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        selector.unregister(stream)
+                        stream.close()
+                        continue
+                    room = max(0, _MAX_DYNAMIC_OUTPUT - len(streams[label]))
+                    streams[label].extend(chunk[:room])
+                    truncated[label] |= len(chunk) > room
+        finally:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            selector.close()
+            for stream in (process.stdout, process.stderr):
+                stream.close()
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+        return (process.returncode, timed_out, bytes(streams["stdout"]), bytes(streams["stderr"]),
+                truncated["stdout"], truncated["stderr"])
+
+    def _run_host_probe(self, profile: str, cwd: Path, root: Path) -> tuple[int | None, bool, bytes, bytes, bool, bool]:
+        commands = self._host_probe_commands(profile, root)
+        if profile == "cmake":
+            with tempfile.TemporaryDirectory(prefix="workforce-cmake-test-") as temporary:
+                argv = [*commands[0][:-1], str(Path(temporary) / "build")]
+                return self._run_host_command(argv, cwd)
+        if len(commands) != 1:
+            raise ValueError("Host probe must map to exactly one fixed command")
+        return self._run_host_command(commands[0], cwd)
+
+    @staticmethod
+    def _dynamic_output_summary(output: str, *, limit: int = 1_800) -> str:
+        """Keep test failure causes near the top and the final suite summary near the tail."""
+        lines = output.splitlines()
+        causes = []
+        patterns = (
+            r"(?:ModuleNotFoundError|ImportError|SyntaxError|AssertionError|PermissionError):",
+            r"(?:could not be found|No tests? found)",
+            r"(?:ERROR collecting|FAILED|test session starts)",
+        )
+        for pattern in patterns:
+            for line in lines:
+                if re.search(pattern, line, re.IGNORECASE):
+                    normalized = line.strip()
+                    if normalized and normalized not in causes:
+                        causes.append(normalized)
+                    if len(causes) >= 8:
+                        break
+            if len(causes) >= 8:
+                break
+        excerpt = "\n".join(causes)
+        if len(excerpt) >= limit:
+            return excerpt[:limit]
+        tail_budget = max(0, limit - len(excerpt) - 24)
+        tail = output[-tail_budget:] if tail_budget else ""
+        if excerpt and tail:
+            return excerpt + "\n[final output]\n" + tail
+        return (excerpt or output)[-limit:]
+
+    def _run_dynamic_probes(self, actions: list[dict], inventory: list[str]) -> list[str]:
+        sandbox = getattr(self.tools, "sandbox", None)
+        root = getattr(self.tools, "root", None)
+        direct_executor = getattr(self.tools, "direct_executor", None)
+        use_host = sandbox is None and self.dynamic_analysis_host and direct_executor is not None
+        if not isinstance(root, Path) or sandbox is None and not use_host:
+            return ["Dynamic checks were requested but neither an approved host runner nor an isolated sandbox is available; none were run."]
+        profiles = self._dynamic_profiles(inventory)
+        if not profiles:
+            return ["No supported runtime manifest was detected; no dynamic test command was run."]
+        findings = []
+        selected_profiles = profiles[:_MAX_DYNAMIC_PROFILES]
+        deferred = profiles[_MAX_DYNAMIC_PROFILES:]
+        initial_status = self._host_git_status(root) if use_host else None
+        for profile, cwd, manifest in selected_profiles:
+            self._check_cancelled()
+            result = None
+            try:
+                if use_host:
+                    cwd_path = (root / cwd).resolve(strict=True) if cwd != "." else root.resolve(strict=True)
+                    if cwd_path != root.resolve(strict=True) and root.resolve(strict=True) not in cwd_path.parents:
+                        raise PermissionError("Detected project directory escapes the configured repository")
+                    outcome = self._run_host_probe(profile, cwd_path, root.resolve(strict=True))
+                    result = SimpleNamespace(
+                        exit_code=outcome[0], timed_out=outcome[1], stdout=outcome[2], stderr=outcome[3],
+                        stdout_truncated=outcome[4], stderr_truncated=outcome[5], cleanup_error=None,
+                    )
+                else:
+                    with tempfile.TemporaryDirectory(
+                        prefix="workforce-dynamic-probe-", dir=str(root.parent),
+                    ) as temporary_root:
+                        workspace = snapshot_workspace(root, Path(temporary_root), destination_name="project")
+                        result = sandbox.run(workspace, "project_probe", profile=profile, cwd=cwd)
+            except Exception as exc:  # noqa: BLE001 - preserve partial analysis and report probe failure
+                message = f"{profile} probe for {manifest} could not run: {type(exc).__name__}: {exc}"
+                findings.append(message)
+                actions.append({"tool": "dynamic_probe", "arguments": {
+                    "profile": profile, "cwd": cwd, "manifest": manifest,
+                }, "ok": False, "output": message[:1000]})
+                continue
+            output = (result.stdout + (b"\n" + result.stderr if result.stderr else b""))
+            decoded = output.decode("utf-8", "replace").strip()
+            detail = self._dynamic_output_summary(decoded)
+            ok = result.exit_code == 0 and not result.timed_out and result.cleanup_error is None
+            state = "passed" if ok else "failed" if not result.timed_out else "timed out"
+            execution_mode = "host" if use_host else "isolated sandbox copy"
+            finding = (f"{profile} dynamic test probe ({manifest}, cwd={cwd}) {state}; "
+                       f"exit={result.exit_code}; stdout_truncated={result.stdout_truncated}; "
+                       f"stderr_truncated={result.stderr_truncated}; execution={execution_mode}; ")
+            if use_host:
+                current_status = self._host_git_status(root)
+                changes = self._status_delta(initial_status or set(), current_status)
+                finding += (
+                    "new Git status entries: " + ", ".join(changes[:12])
+                    + ". Existing dirty files and ignored files may still have changed."
+                    if changes else
+                    "no new Git status entries detected; pre-existing dirty or ignored files may still have changed."
+                )
+            else:
+                finding += "changes were discarded with the temporary sandbox copy."
+            if detail:
+                finding += f" Output: {detail}"
+            findings.append(finding)
+            actions.append({"tool": "dynamic_probe", "arguments": {
+                "profile": profile, "cwd": cwd, "manifest": manifest,
+            }, "ok": ok, "output": finding[:2_500]})
+            self._check_cancelled()
+        if deferred:
+            deferred_names = ", ".join(f"{profile}@{cwd}" for profile, cwd, _ in deferred[:12])
+            notice = (f"Deferred {len(deferred)} additional detected project profile(s) due to the "
+                      f"per-run safety budget: {deferred_names}.")
+            findings.append(notice)
+            actions.append({"tool": "dynamic_probe_budget", "arguments": {
+                "max_profiles": _MAX_DYNAMIC_PROFILES,
+            }, "ok": True, "output": notice})
+        return findings
+
+    @staticmethod
+    def _host_git_status(root: Path) -> set[str]:
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(root), "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+                cwd=root, env=os.environ.copy(), stdin=subprocess.DEVNULL,
+                capture_output=True, timeout=10, check=False, shell=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return set()
+        if result.returncode != 0:
+            return set()
+        return {entry.decode("utf-8", "replace") for entry in result.stdout.split(b"\0") if entry}
+
+    @staticmethod
+    def _status_delta(before: set[str], after: set[str]) -> list[str]:
+        return sorted(after - before)
 
     @staticmethod
     def _priority(path: str) -> tuple[int, int, str]:
@@ -490,8 +779,42 @@ class RepositoryInvestigator:
         return len(words & indonesian_markers) >= 3
 
     @staticmethod
+    def _response_covers_dynamic(response: str, dynamic_findings: list[str] | None) -> bool:
+        if not dynamic_findings:
+            return True
+        lowered = response.casefold()
+        if "deferred" in " ".join(dynamic_findings).casefold() and "defer" not in lowered:
+            return False
+        for finding in dynamic_findings:
+            if "dynamic test probe" not in finding:
+                if "deferred" in finding.casefold() and "defer" not in lowered:
+                    return False
+                continue
+            profile = finding.split(" dynamic test probe", 1)[0].split()[-1].casefold()
+            state_match = re.search(r"\) (passed|failed|timed out);", finding)
+            state_words = {
+                "passed": ("passed", "lulus", "berhasil"),
+                "failed": ("failed", "gagal", "error"),
+                "timed out": ("timed out", "timeout", "kehabisan waktu"),
+            }
+            acknowledged_state = (state_match is not None and any(
+                word in lowered for word in state_words[state_match.group(1)]
+            ))
+            if not state_match or profile not in lowered or not acknowledged_state:
+                return False
+            cause_lines = [line.strip() for line in finding.split("Output:", 1)[-1].splitlines()
+                           if line.strip()]
+            if cause_lines and not any(line.casefold() in lowered for line in cause_lines[:3]):
+                # The answer may summarize a long error; require at least the principal error token.
+                token = re.search(r"(?:ModuleNotFoundError|ImportError|SyntaxError|AssertionError):\s*[^\n]+",
+                                  "\n".join(cause_lines))
+                if token and token.group(0).casefold() not in lowered:
+                    return False
+        return True
+
+    @staticmethod
     def _evidence_fallback(objective: str, files: list[tuple[str, str]],
-                           static_analysis: str) -> str:
+                           static_analysis: str, dynamic_findings: list[str] | None = None) -> str:
         """Produce a restrained, cited map from inspected facts if prose synthesis fails."""
         paths = [path for path, _ in files]
         source_paths = [path for path in paths if PurePosixPath(path).suffix.casefold() == ".py"]
@@ -563,9 +886,15 @@ class RepositoryInvestigator:
                      + (" Metadata yang dinyatakan proyek: "
                          + "; ".join(project_facts[:2] + description_facts[:1])
                          if project_facts or description_facts else ""),
-                     "**Batas kesimpulan.** Pemeriksaan ini statis dan read-only; aplikasi serta tes tidak dijalankan. "
-                     "Karena itu, urutan panggilan runtime, semua alur data, dan validitas hasil prediksi belum "
-                     "terbukti. Untuk menutup celah, telusuri import/call sites dari CLI ke data provider, "
+                    "**Pemeriksaan dinamis.** "
+                     + ("; ".join((dynamic_findings or [])[:_MAX_DYNAMIC_PROFILES + 1]) if dynamic_findings else
+                     "Tidak diminta atau tidak dijalankan; hasil runtime belum terverifikasi."),
+                     "**Batas kesimpulan.** Pemeriksaan source bersifat statis dan read-only. "
+                     + (("Probe test dinamis telah dicoba untuk profile yang tercantum di atas; "
+                          "itu tidak berarti tes lulus atau aplikasi penuh berhasil dijalankan. ")
+                         if dynamic_findings else "Aplikasi dan tes tidak dijalankan. ")
+                     + "Karena itu, seluruh urutan panggilan runtime, semua alur data, dan validitas hasil prediksi "
+                     "belum terbukti. Untuk menutup celah, telusuri import/call sites dari CLI ke data provider, "
                      "model, database, risk, dan backtesting, lalu cocokkan dengan tes. "
                      + ("Deklarasi yang terlihat: " + "; ".join(
                           line[:200] for line in declaration_facts[:5]) if declaration_facts else ""),
@@ -589,11 +918,17 @@ class RepositoryInvestigator:
                 + ("; ".join(project_facts[:2] + description_facts[:1])
                     if project_facts or description_facts else
                     "Package metadata or product description was not part of the inspected evidence."),
+                "**Dynamic checks.** "
+                + ("; ".join((dynamic_findings or [])[:_MAX_DYNAMIC_PROFILES + 1]) if dynamic_findings else
+                    "Not requested or not run; runtime behavior remains unverified."),
                 "**Layers not inspected.** "
                 + (", ".join(missing_layers[:9]) if missing_layers else
                     "Each major mapped layer has at least one evidence file."),
-            "**What remains unverified.** This is bounded static inspection; the application and tests were not "
-            "run, so dynamic behavior, complete data flows, and prediction quality remain unknown. The next "
+                "**What remains unverified.** This is bounded static inspection. "
+                + ("Dynamic probes were attempted for the profiles listed above; that does not mean tests passed "
+                    "or that the full application was launched. " if dynamic_findings else
+                    "The application and tests were not run. ")
+                + "Complete data flows, untested runtime paths, and prediction quality remain unknown. The next "
             "useful step is to trace the entrypoint through service/data/model/database layers and compare the "
             "findings with relevant tests. "
             + ("Notable declarations observed: " + "; ".join(
@@ -603,7 +938,7 @@ class RepositoryInvestigator:
 
     def _synthesize(self, objective: str, context: str, questions: list[str],
                     files: list[tuple[str, str]], searches: list[str],
-                    static_analysis: str = "") -> str | None:
+                    static_analysis: str = "", dynamic_findings: list[str] | None = None) -> str | None:
         evidence_parts = []
         if static_analysis:
             evidence_parts.append("[NON-EXECUTING STATIC PYTHON STRUCTURE]\n"
@@ -612,6 +947,9 @@ class RepositoryInvestigator:
         evidence_parts.append("[SOURCE FILE EXCERPTS]\n" + file_evidence[:8_500])
         if searches:
             evidence_parts.append("[LITERAL SEARCH RESULTS]\n" + "\n".join(searches)[:1_500])
+        if dynamic_findings:
+            evidence_parts.append("[DYNAMIC TEST RESULTS FROM ISOLATED TEMPORARY COPIES]\n"
+                                  + "\n".join(dynamic_findings[:_MAX_DYNAMIC_PROFILES + 1])[:4_000])
         evidence = "\n\n".join(evidence_parts)[:_MAX_TOTAL_EVIDENCE_CHARS]
         language_instruction = (
             "Write the entire answer in natural Indonesian, matching the user's language. "
@@ -628,7 +966,9 @@ class RepositoryInvestigator:
             "repository. Distinguish directly observed facts, reasonable inferences, unknowns, and advice. "
             "Explain the architecture at useful depth: responsibilities and dependencies, entrypoints and "
             "execution/data flows, persistence and integrations, safety/validation boundaries, tests, risks, "
-            "and prioritized recommendations where evidence supports them. Cite exact repository paths inline. "
+            "and prioritized recommendations where evidence supports them. For dynamic checks, state exactly "
+            "which runtime profile ran and whether it passed, failed, or was unavailable; never extrapolate "
+            "one test result to all application behavior. Cite exact repository paths inline. "
             "Lead with a concise conclusion, then use at most four short, distinct headings. Do not use a "
             "numbered report outline, duplicate headings, repeat the same recommendation, or add a generic "
             "closing paragraph. Cite only files present in the supplied evidence; never infer that a known "
@@ -648,7 +988,8 @@ class RepositoryInvestigator:
                 response = result.get("response")
                 if (isinstance(response, str)
                         and self._response_is_grounded(response, [p for p, _ in files])
-                        and self._response_matches_language(objective, response)):
+                    and self._response_matches_language(objective, response)
+                    and self._response_covers_dynamic(response, dynamic_findings)):
                     return response.strip()[:8_000]
                 prompt += (
                     "\n\nREVISION REQUIRED: The previous response was too generic, omitted enough inspected "
@@ -661,7 +1002,7 @@ class RepositoryInvestigator:
             except Exception as exc:  # noqa: BLE001 - an unusable synthesis must not claim completion
                 _LOGGER.debug("Investigation synthesis failed: %s", type(exc).__name__)
         if len(files) >= 3:
-            return self._evidence_fallback(objective, files, static_analysis)
+            return self._evidence_fallback(objective, files, static_analysis, dynamic_findings)
         return None
 
     def execute(self, task: Task, context: str = "", *, run_id: str | None = None) -> AgentResult:
@@ -738,9 +1079,12 @@ class RepositoryInvestigator:
                     actions=actions, status="incomplete",
                 )
             static_analysis = self._static_python_analysis(raw_file_evidence)
+            dynamic_findings = (self._run_dynamic_probes(actions, inventory)
+                                if self.dynamic_analysis else [])
             self._notify("investigation_synthesis_started", files=[path for path, _ in file_evidence])
             response = self._synthesize(
                 task.description, context, questions, file_evidence, searches, static_analysis,
+                dynamic_findings,
             )
             if response is None:
                 summary = (
