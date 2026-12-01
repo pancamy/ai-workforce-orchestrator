@@ -38,6 +38,125 @@ def test_unapproved_command_rejected(tmp_path):
     assert not result.ok
 
 
+def test_maven_project_uses_fixed_host_test_command_when_authorized(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "pom.xml").write_text("<project />", encoding="utf-8")
+
+    class DirectExecutor:
+        def run_command(self, workspace, argv):
+            assert workspace == root.resolve()
+            assert argv[:3] == ["mvn", "-B", "-ntp"]
+            assert argv[3].startswith("-Dproject.build.directory=")
+            assert argv[4] == "test"
+            return SandboxResult("run_command", b"BUILD SUCCESS", b"", 0, False, False, False, "host")
+
+    tools = WorkspaceTools(
+        root, WorkforceConfig(allow_tests=True), direct_executor=DirectExecutor(),
+        external_access_approval=lambda action, _details: action == "host_tests",
+    )
+
+    result = tools.dispatch("run_tests", {"path": "."})
+
+    assert result.ok
+    assert result.output == "BUILD SUCCESS"
+    assert result.metadata["operation"] == "run_command"
+
+
+def test_host_command_requires_fresh_approval_before_each_execution(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    approvals = []
+
+    class DirectExecutor:
+        executions = 0
+
+        def run_command(self, workspace, argv):
+            self.executions += 1
+            return SandboxResult("run_command", b"ok", b"", 0, False, False, False, "host")
+
+    executor = DirectExecutor()
+
+    def approve(action, details):
+        approvals.append((action, details))
+        return True
+
+    tools = WorkspaceTools(
+        root, WorkforceConfig(allow_tests=True), direct_executor=executor,
+        external_access_approval=approve,
+    )
+
+    for _ in range(2):
+        assert tools.dispatch("run_command", {"argv": ["curl", "https://example.test"]}).ok
+
+    assert executor.executions == 2
+    assert approvals == [("host_command", ["curl", "https://example.test"])] * 2
+
+
+def test_host_command_is_blocked_when_user_declines_access(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+
+    class DirectExecutor:
+        def run_command(self, workspace, argv):
+            raise AssertionError("command must not execute after denial")
+
+    tools = WorkspaceTools(
+        root, WorkforceConfig(allow_tests=True), direct_executor=DirectExecutor(),
+        external_access_approval=lambda _action, _details: False,
+    )
+
+    result = tools.dispatch("run_command", {"argv": ["curl", "https://example.test"]})
+
+    assert not result.ok
+    assert "not approved" in result.output
+
+
+def test_host_tests_require_separate_approval(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "pom.xml").write_text("<project />", encoding="utf-8")
+
+    class DirectExecutor:
+        def run_command(self, workspace, argv):
+            raise AssertionError("test command must not execute after denial")
+
+    tools = WorkspaceTools(
+        root, WorkforceConfig(allow_tests=True), direct_executor=DirectExecutor(),
+        external_access_approval=lambda _action, _details: False,
+    )
+
+    result = tools.dispatch("run_tests", {"path": "."})
+
+    assert not result.ok
+    assert "not approved" in result.output
+
+
+def test_maven_project_uses_offline_sandbox_profile(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "pom.xml").write_text("<project />", encoding="utf-8")
+
+    class MavenSandbox:
+        image = "sha256:" + "a" * 64
+
+        def run(self, workspace, operation, **arguments):
+            assert operation == "project_probe"
+            assert arguments == {"profile": "maven", "cwd": "."}
+            return SandboxResult(operation, b"BUILD SUCCESS", b"", 0, False, False, False, "container")
+
+    tools = WorkspaceTools(
+        root, WorkforceConfig(allow_tests=True, sandbox_image=MavenSandbox.image),
+        sandbox=MavenSandbox(),
+    )
+
+    result = tools.dispatch("run_tests", {"path": "."})
+
+    assert result.ok
+    assert result.output == "BUILD SUCCESS"
+    assert result.metadata["operation"] == "project_probe"
+
+
 def test_sensitive_files_remain_protected_with_write_enabled(tmp_path):
     root = tmp_path / "repo"
     root.mkdir()

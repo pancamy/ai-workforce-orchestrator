@@ -130,6 +130,14 @@ class ConversationalIntelligence:
             r"add|tambahkan|update|ubah|modifikasi|buatkan|hapus|remove|create)\b",
             text,
         )
+        if explicit_change is None:
+            explicit_change = re.search(
+                r"\b(?:ingin|mau|hendak|bantu|tolong|please|want to|need to|help me)\b"
+                r"(?:.{0,80}?)\b(?:implementasikan|implement|perbaiki|fix|refactor(?:kan)?|"
+                r"add|tambahkan|update|ubah|modifikasi|buatkan|membuat|bikin|bikinkan|"
+                r"mengembangkan|create|build|generate|scaffold)\b",
+                text,
+            )
         if advice_question and not explicit_change:
             return IntentCategory.FOLLOW_UP if has_context else IntentCategory.CODE_INVESTIGATION
         if explicit_change:

@@ -366,35 +366,37 @@ def test_publish_branch_flag_is_explicit_and_forwarded_to_graph(setup_cli, monke
     assert observed[-1].publish_to_source is True
 
 
-def test_direct_worktree_requires_existing_permissions_and_is_forwarded(setup_cli, monkeypatch):
+def test_direct_worktree_requests_one_run_permission_and_is_forwarded(setup_cli, monkeypatch):
     runner, config, path = setup_cli
     config.allow_write = False
     config.allow_git = False
     config.allow_tests = False
-    blocked = runner.invoke(cli.app, ["run", "objective", "--direct-worktree"])
-    assert blocked.exit_code == 1
-    assert "allow_write, allow_git, allow_tests" in " ".join(blocked.output.split())
+    denied = runner.invoke(cli.app, ["run", "objective", "--direct-worktree"], input="n\n")
+    assert denied.exit_code == 0
+    assert "ONE-RUN HOST PERMISSION REQUEST" in denied.output
     assert Database(path).latest_run() is None
 
-    config.allow_write = True
-    config.allow_git = True
-    config.allow_tests = True
     observed = []
 
     class Graph:
         def __init__(self, *args):
             self.direct_worktree = False
             self.publish_to_source = False
+            self.execution_config = args[2].config
             observed.append(self)
 
         def invoke(self, objective):
             return {"results": [{"status": "completed"}], "report": "verified"}
 
     monkeypatch.setattr(cli, "WorkforceGraph", Graph)
-    result = runner.invoke(cli.app, ["run", "objective", "--direct-worktree"])
+    result = runner.invoke(cli.app, ["run", "objective", "--direct-worktree"], input="y\n")
     assert result.exit_code == 0, result.output
     assert "ACTIVE CHECKOUT HOST MODE" in result.output
     assert observed[-1].direct_worktree is True
+    assert observed[-1].execution_config.allow_write is True
+    assert observed[-1].execution_config.allow_git is True
+    assert observed[-1].execution_config.allow_tests is True
+    assert config.allow_write is False and config.allow_git is False and config.allow_tests is False
 
     incompatible = runner.invoke(
         cli.app,
@@ -409,6 +411,55 @@ def test_direct_worktree_requires_existing_permissions_and_is_forwarded(setup_cl
     )
     assert invalid_test_scope.exit_code == 2
     assert "requires --direct-worktree or --direct-checkout" in invalid_test_scope.output
+
+
+def test_approved_spring_boot_style_run_initializes_empty_project_and_ephemeral_permissions(
+    setup_cli, monkeypatch,
+):
+    runner, config, path = setup_cli
+    empty_project = config.project_path.parent / "empty-spring-project"
+    empty_project.mkdir()
+    config.project_path = empty_project
+    config.allow_write = False
+    config.allow_git = False
+    config.allow_tests = False
+    observed = []
+
+    class Graph:
+        def __init__(self, *args):
+            self.execution_config = args[2].config
+            self.direct_checkout = False
+            self.direct_worktree = False
+            self.publish_to_source = False
+            self.requested_read_only_mode = False
+            self.conversation_context = ""
+            self.resume_context = None
+            self.resume_checkpoint = None
+            observed.append(self)
+
+        def invoke(self, objective):
+            return {"results": [{"status": "completed"}], "report": "base project created"}
+
+    monkeypatch.setattr(cli, "services", lambda: (config, Database(path), ReadyModel()))
+    monkeypatch.setattr(cli, "WorkforceGraph", Graph)
+
+    result = runner.invoke(
+        cli.app,
+        ["run", "saat ini aku ingin membuat base project Spring Boot kalkulator"],
+        input="y\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "initialize a local Git repository" in result.output
+    assert (empty_project / ".git").is_dir()
+    assert subprocess.run(
+        ["git", "-C", str(empty_project), "rev-parse", "HEAD"],
+        capture_output=True, check=False,
+    ).returncode == 0
+    assert observed[-1].execution_config.allow_write is True
+    assert observed[-1].execution_config.allow_git is True
+    assert observed[-1].execution_config.allow_tests is True
+    assert config.allow_write is False and config.allow_git is False and config.allow_tests is False
 
 
 def test_direct_checkout_flag_is_forwarded_to_graph(setup_cli, monkeypatch):

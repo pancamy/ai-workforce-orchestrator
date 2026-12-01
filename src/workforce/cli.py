@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import uuid
 from contextlib import closing
 from pathlib import Path
@@ -57,6 +58,25 @@ def services() -> tuple[WorkforceConfig, Database, OllamaProvider]:
         num_threads=config.ollama_num_threads)
 
 
+def _confirm_external_access(action: str, details: object) -> bool:
+    """Ask separately for each host operation that could make external requests."""
+    if action == "host_command":
+        console.print(
+            "NETWORK ACCESS REQUEST: this host command may download files or contact external services. "
+            "Approval applies only to this command.",
+            markup=False,
+        )
+        console.print(Text("Requested argv: " + json.dumps(details, ensure_ascii=False)))
+    else:
+        console.print(
+            "NETWORK ACCESS REQUEST: host tests may download dependencies or contact external services. "
+            "Approval applies only to this test operation.",
+            markup=False,
+        )
+        console.print(Text(f"Requested test target: {details}"))
+    return typer.confirm("Allow this operation to run on the host?", default=False)
+
+
 def sandbox_runtime_status(image: str | None) -> tuple[bool, str]:
     try:
         configured = isolation.require_isolated_execution(image)
@@ -76,6 +96,50 @@ def require_project(config: WorkforceConfig) -> Path:
     if not path.is_dir() or not (path / ".git").exists():
         raise typer.BadParameter("Configured project_path must be a Git repository")
     return path
+
+
+def configured_project_path(config: WorkforceConfig) -> Path:
+    """Resolve the explicit project directory without requiring Git initialization yet."""
+    if config.project_path is None:
+        raise typer.BadParameter("Set project_path with `workforce config set project_path /absolute/path` first")
+    try:
+        path = config.project_path.expanduser().resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise typer.BadParameter(f"Cannot access configured project_path: {exc}") from exc
+    if not path.is_dir():
+        raise typer.BadParameter("Configured project_path must be a directory")
+    return path
+
+
+def initialize_empty_project_repository(project: Path) -> None:
+    """Initialize an empty project directory and a local baseline commit, never a non-empty tree."""
+    if (project / ".git").exists():
+        return
+    try:
+        entries = list(project.iterdir())
+    except OSError as exc:
+        raise typer.BadParameter(f"Cannot inspect configured project_path: {exc}") from exc
+    if entries:
+        raise typer.BadParameter(
+            "Configured project_path is not a Git repository and is not empty. "
+            "Initialize Git yourself or configure a Git repository; Workforce will not adopt existing files."
+        )
+    init = subprocess.run(
+        ["git", "-C", str(project), "init", "--quiet", "--initial-branch=main", "--template=/dev/null"],
+        cwd=project, stdin=subprocess.DEVNULL, capture_output=True, check=False, shell=False,
+    )
+    if init.returncode != 0:
+        detail = init.stderr.decode("utf-8", "replace")[:500]
+        raise typer.BadParameter(f"Could not initialize the approved empty project repository: {detail}")
+    commit = subprocess.run(
+        ["git", "-C", str(project), "-c", "core.hooksPath=/dev/null",
+         "-c", "user.name=Workforce", "-c", "user.email=workforce@localhost",
+         "commit", "--allow-empty", "--quiet", "-m", "Workforce project baseline"],
+        cwd=project, stdin=subprocess.DEVNULL, capture_output=True, check=False, shell=False,
+    )
+    if commit.returncode != 0:
+        detail = commit.stderr.decode("utf-8", "replace")[:500]
+        raise typer.BadParameter(f"Could not create the approved empty project baseline commit: {detail}")
 
 
 def _conversation_project_root(config: WorkforceConfig) -> str | None:
@@ -599,17 +663,47 @@ def run(
 
     read_only_request = (intelligence.is_investigative(intent)
                          or Director.is_read_only_objective(objective))
+    execution_config = config
+    project: Path | None = None
     if direct_mode:
+        project = configured_project_path(config)
         missing_permissions = [name for name, enabled in (
             ("allow_write", config.allow_write), ("allow_git", config.allow_git),
             ("allow_tests", config.allow_tests),
         ) if not enabled and not read_only_request]
         if read_only_request and not config.allow_read:
             missing_permissions.append("allow_read")
-        if missing_permissions:
-            console.print("[red]Direct worktree mode requires explicit permissions: "
-                          f"{', '.join(missing_permissions)}[/red]")
-            raise typer.Exit(1)
+        initialize_git = (not (project / ".git").exists() and not read_only_request
+                          and not any(project.iterdir()))
+        if (not (project / ".git").exists() and not initialize_git):
+            require_project(config)
+        if missing_permissions or initialize_git:
+            grant_text = ", ".join(missing_permissions) if missing_permissions else "none"
+            bootstrap_text = (
+                " The configured target is empty; this run will initialize a local Git repository "
+                "and create an empty baseline commit."
+                if initialize_git else ""
+            )
+            console.print(
+                "ONE-RUN HOST PERMISSION REQUEST: this direct mode runs on the configured repository "
+                "with your user privileges. Requested capabilities to enable for this invocation only: "
+                f"{grant_text}. Test commands may execute project code, modify files, access available "
+                "credentials/network, or start processes; Workforce will not roll back host side effects."
+                + bootstrap_text,
+                markup=False,
+            )
+            if not typer.confirm("Allow the requested host workflow for this run?", default=False):
+                console.print("Run was not approved; no workflow run was created.")
+                return
+            updates = {name: True for name in missing_permissions}
+            if updates:
+                execution_config = config.model_copy(update=updates)
+            if initialize_git:
+                try:
+                    initialize_empty_project_repository(project)
+                except typer.BadParameter as exc:
+                    console.print(f"[red]Cannot initialize project target: {exc}[/red]")
+                    raise typer.Exit(1) from exc
         console.print(
             ("READ-ONLY HOST INSPECTION: agents receive read-only tools for this analysis request. "
              "No writes, tests, commands, staging, or commits are allowed."
@@ -618,7 +712,8 @@ def run(
              "No Docker isolation; use only a repository you trust."),
             markup=False,
         )
-    project = require_project(config)
+    if project is None:
+        project = require_project(config)
     checkpoint_record = None
     if resume_checkpoint is not None:
         try:
@@ -639,7 +734,7 @@ def run(
                 )
         except (CheckpointError, OSError, ValueError) as exc:
             console.print(f"[yellow]Project context unavailable: {exc}[/yellow]", markup=False)
-    if not config.allow_write:
+    if not execution_config.allow_write:
         console.print("[yellow]Read-only by default. Configure allow_write=true to permit changes.[/yellow]")
     try:
         run_state, owner_token = db.acquire_run(objective)
@@ -662,19 +757,24 @@ def run(
         console.print(f"Run ID: {run_state.id}")
         console.print(f"Objective: {objective}", markup=False)
         try:
-            connector = ProjectConnector(config, config.state_dir / "worktrees")
+            connector = ProjectConnector(
+                execution_config,
+                execution_config.state_dir / "worktrees",
+                external_access_approval=_confirm_external_access,
+            )
         except ValueError as exc:
             raise typer.BadParameter(str(exc)) from exc
         graph = WorkforceGraph(Director(run_model), run_model, connector, db,
-                               config.state_dir / "worktrees", config.max_agent_steps, config.max_revisions,
+                               execution_config.state_dir / "worktrees", execution_config.max_agent_steps,
+                               execution_config.max_revisions,
                                _render_progress)
         graph.publish_to_source = publish_branch
         graph.direct_worktree = direct_worktree
         graph.direct_checkout = direct_checkout
         graph.direct_timeout_seconds = direct_timeout
         graph.direct_test_target = direct_test_target
-        graph.project_learning_enabled = config.project_learning_enabled
-        graph.max_consultations_per_task = config.max_consultations_per_task
+        graph.project_learning_enabled = execution_config.project_learning_enabled
+        graph.max_consultations_per_task = execution_config.max_consultations_per_task
         graph.requested_read_only_mode = read_only_request
         graph.dynamic_analysis = dynamic_analysis
         graph.dynamic_analysis_host = dynamic_analysis_host

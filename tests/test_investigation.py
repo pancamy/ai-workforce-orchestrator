@@ -223,7 +223,10 @@ def test_approved_host_probe_runs_in_project_environment_and_reports_changes(tmp
     subprocess.run(["git", "-C", str(root), "add", "pyproject.toml", "test_host_probe.py"], check=True)
     subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "test fixture"], check=True)
 
-    tools = SimpleNamespace(root=root, sandbox=None, direct_executor=object())
+    tools = SimpleNamespace(
+        root=root, sandbox=None, direct_executor=object(),
+        external_access_approval=lambda action, details: action == "host_tests" and "python" in details,
+    )
     investigator = RepositoryInvestigator(
         InvestigationModel(), tools, dynamic_analysis=True, dynamic_analysis_host=True,
         dynamic_timeout=30,
@@ -244,6 +247,29 @@ def test_approved_host_probe_runs_in_project_environment_and_reports_changes(tmp
     assert "execution=host" in findings[0]
     assert "probe-marker.txt" in findings[0]
     assert (root / "probe-marker.txt").read_text(encoding="utf-8") == "host test ran"
+
+
+def test_host_dynamic_probe_is_not_run_without_per_profile_approval(tmp_path, monkeypatch):
+    root = tmp_path / "trusted-project"
+    root.mkdir()
+    (root / "pyproject.toml").write_text("[project]\nname='trusted-project'\n", encoding="utf-8")
+    approvals = []
+    tools = SimpleNamespace(
+        root=root, sandbox=None, direct_executor=object(),
+        external_access_approval=lambda action, details: approvals.append((action, details)) or False,
+    )
+    investigator = RepositoryInvestigator(
+        InvestigationModel(), tools, dynamic_analysis=True, dynamic_analysis_host=True,
+    )
+    monkeypatch.setattr(
+        investigator, "_run_host_probe",
+        lambda *_args: (_ for _ in ()).throw(AssertionError("probe must not run after denial")),
+    )
+
+    findings = investigator._run_dynamic_probes([], ["pyproject.toml"])
+
+    assert approvals == [("host_tests", "dynamic test profile=python, manifest=pyproject.toml, cwd=.")]
+    assert "not approved" in findings[0]
 
 
 def test_dynamic_probe_failure_report_keeps_collection_error_cause(tmp_path):

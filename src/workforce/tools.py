@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 import stat
+import tempfile
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
@@ -26,7 +28,8 @@ class WorkspaceTools:
 
     def __init__(self, root: Path, config: WorkforceConfig, *, writable: bool | None = None,
                  sandbox: SandboxWorkspace | None = None,
-                 direct_executor: DirectHostExecutor | None = None):
+                 direct_executor: DirectHostExecutor | None = None,
+                 external_access_approval: Callable[[str, object], bool] | None = None):
         self.root = root.expanduser().resolve(strict=True)
         root_stat = self.root.stat()
         self._root_identity = (root_stat.st_dev, root_stat.st_ino)
@@ -34,6 +37,7 @@ class WorkspaceTools:
         self.writable = config.allow_write if writable is None else writable
         self.sandbox = sandbox
         self.direct_executor = direct_executor
+        self.external_access_approval = external_access_approval
 
     def _path(self, relative: str) -> Path:
         candidate = (self.root / relative).resolve(strict=False)
@@ -361,13 +365,20 @@ class WorkspaceTools:
             if name == "run_tests":
                 if not self.config.allow_tests:
                     raise PermissionError("Test execution is disabled; explicitly enable allow_tests")
+                if self.direct_executor is not None and not self._approve_external_access(
+                    "host_tests", arguments.get("path", ".")
+                ):
+                    raise PermissionError("Host test execution was not approved for this operation")
                 return self._run_tests(arguments.get("path", "."))
             if name == "run_command":
                 if not self.config.allow_tests:
                     raise PermissionError("Host command execution is disabled; enable allow_tests explicitly")
                 if self.direct_executor is None:
                     raise PermissionError("run_command is available only in --direct-worktree mode")
-                return self._result(self.direct_executor.run_command(self.root, arguments.get("argv")))
+                argv = arguments.get("argv")
+                if not self._approve_external_access("host_command", argv):
+                    raise PermissionError("Host command was not approved for this operation")
+                return self._result(self.direct_executor.run_command(self.root, argv))
             if name in {"git_status", "git_diff"}:
                 if not self.config.allow_git:
                     raise PermissionError("Git inspection is disabled; explicitly enable allow_git")
@@ -389,10 +400,25 @@ class WorkspaceTools:
         except Exception as exc:  # noqa: BLE001 - convert all denied/tool failures into evidence
             return ToolResult(ok=False, output=f"{type(exc).__name__}: {exc}")
 
+    def _approve_external_access(self, action: str, details: object) -> bool:
+        """Require a fresh user decision before each host operation that may access a network."""
+        if self.external_access_approval is None:
+            return False
+        return bool(self.external_access_approval(action, details))
+
     def _run_tests(self, path: str) -> ToolResult:
         target = self._path(path)
         if not target.exists():
             raise FileNotFoundError(path)
+        if (self.root / "pom.xml").is_file():
+            if self.direct_executor is not None:
+                with tempfile.TemporaryDirectory(prefix="workforce-maven-build-") as build_dir:
+                    result = self.direct_executor.run_command(
+                        self.root,
+                        ["mvn", "-B", "-ntp", f"-Dproject.build.directory={build_dir}/target", "test"],
+                    )
+                return self._result(result)
+            return self.sandbox_operation("project_probe", profile="maven", cwd=".")
         relative = target.relative_to(self.root).as_posix() or "."
         return self.sandbox_operation("pytest", target=relative)
 
@@ -407,7 +433,8 @@ class WorkspaceTools:
         result = self.sandbox.run(self.root, operation, **arguments)
         # run_operation imports the container result by atomic directory exchange,
         # so the root inode changes on each successful transport, including pytest failure.
-        self._refresh_root_identity_after_sandbox_exchange()
+        if operation != "project_probe":
+            self._refresh_root_identity_after_sandbox_exchange()
         return self._result(result)
 
     def _commit(self, message: str) -> ToolResult:

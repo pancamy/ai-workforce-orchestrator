@@ -203,7 +203,9 @@ def test_opt_in_publishes_verified_patch_to_new_source_branch_only(tmp_path):
     database = Database(state / "workforce.sqlite3")
     model = ScriptedModel()
     events = []
-    graph = WorkforceGraph(Director(model), model, ProjectConnector(config), database,
+    graph = WorkforceGraph(Director(model), model, ProjectConnector(
+        config, external_access_approval=lambda action, _details: action == "host_tests",
+    ), database,
                            state / "worktrees", max_steps=3, max_revisions=1,
                            progress_callback=events.append)
     graph.publish_to_source = True
@@ -245,7 +247,9 @@ def test_direct_worktree_mode_runs_task_on_host_linked_branch(tmp_path, monkeypa
                              allow_write=True, allow_tests=True, sandbox_image=None)
     database = Database(state / "workforce.sqlite3")
     model = ScriptedModel()
-    graph = WorkforceGraph(Director(model), model, ProjectConnector(config), database,
+    graph = WorkforceGraph(Director(model), model, ProjectConnector(
+        config, external_access_approval=lambda action, _details: action == "host_tests",
+    ), database,
                            state / "worktrees", max_steps=3, max_revisions=1)
     graph.direct_worktree = True
     graph.direct_test_target = "test_smoke.py"
@@ -297,7 +301,9 @@ def test_direct_checkout_mode_runs_in_configured_repository_and_branches_in_plac
                              allow_write=True, allow_tests=True, sandbox_image=None)
     database = Database(state / "workforce.sqlite3")
     model = ScriptedModel()
-    graph = WorkforceGraph(Director(model), model, ProjectConnector(config), database,
+    graph = WorkforceGraph(Director(model), model, ProjectConnector(
+        config, external_access_approval=lambda action, _details: action == "host_tests",
+    ), database,
                            state / "worktrees", max_steps=3, max_revisions=1)
     graph.direct_checkout = True
     graph.direct_test_target = "test_smoke.py"

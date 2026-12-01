@@ -70,7 +70,10 @@ def test_direct_host_git_and_pytest_work_only_inside_authorized_branch(tmp_path)
     (workspace / "test_app.py").write_text(
         "from app import answer\ndef test_answer():\n    assert answer() == 42\n", encoding="utf-8")
     config = WorkforceConfig(allow_read=True, allow_write=True, allow_git=True, allow_tests=True)
-    tools = WorkspaceTools(workspace, config, direct_executor=executor)
+    tools = WorkspaceTools(
+        workspace, config, direct_executor=executor,
+        external_access_approval=lambda action, _details: action == "host_tests",
+    )
 
     qa = tools.dispatch("run_tests", {"path": "test_app.py"})
     staged = tools.dispatch("git_stage", {})
@@ -314,13 +317,19 @@ def test_employee_can_execute_argv_command_only_with_direct_executor(tmp_path):
     workspace, _ = manager.create(str(uuid.uuid4()))
     assert manager.executor is not None
     config = WorkforceConfig(allow_read=True, allow_write=True, allow_git=True, allow_tests=True)
-    tools = WorkspaceTools(workspace, config, direct_executor=manager.executor)
+    tools = WorkspaceTools(
+        workspace, config, direct_executor=manager.executor,
+        external_access_approval=lambda action, _details: action == "host_command",
+    )
 
     class Model:
-        calls = 0
+        def __init__(self):
+            self.calls = 0
+            self.prompts = []
 
         def complete(self, system, prompt):
             self.calls += 1
+            self.prompts.append(prompt)
             if self.calls == 1:
                 assert "run_command:" in prompt
                 return json.dumps({"tool": "run_command", "arguments": {
@@ -328,7 +337,7 @@ def test_employee_can_execute_argv_command_only_with_direct_executor(tmp_path):
             return '{"tool":"done","arguments":{},"summary":"Host command returned direct-ok."}'
 
     model = Model()
-    result = EmployeeAgent(EMPLOYEES["python_developer"], model, tools, 3).execute(
+    result = EmployeeAgent(EMPLOYEES["java_developer"], model, tools, 3).execute(
         Task(title="Check direct mode", description="Run a harmless Python command.")
     )
 
@@ -336,6 +345,9 @@ def test_employee_can_execute_argv_command_only_with_direct_executor(tmp_path):
     assert result.actions[0]["tool"] == "run_command"
     assert result.actions[0]["ok"] is True
     assert "direct-ok" in result.actions[0]["output"]
+    assert "language and framework explicitly requested" in model.prompts[0]
+    assert "dotnet new" in model.prompts[0]
+    assert "Spring Initializr" in model.prompts[0]
 
 
 def test_direct_search_code_finds_real_nested_module_without_external_cli(tmp_path):

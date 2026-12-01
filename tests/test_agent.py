@@ -35,6 +35,38 @@ def test_agent_executes_scoped_tools_and_returns_evidence(tmp_path):
     assert (root / "hello.py").exists()
 
 
+def test_agent_can_scaffold_new_project_in_empty_workspace_without_listing_loop(tmp_path):
+    root = tmp_path / "empty-project"
+    root.mkdir()
+    model = ScriptedModel([
+        {"tool": "write_file", "arguments": {
+            "path": "pom.xml",
+            "content": "<project><modelVersion>4.0.0</modelVersion><artifactId>calculator</artifactId></project>\n",
+        }, "summary": ""},
+        {"tool": "write_file", "arguments": {
+            "path": "src/main/java/example/Application.java",
+            "content": "package example;\n@SpringBootApplication class Application {}\n",
+        }, "summary": ""},
+        {"tool": "done", "arguments": {},
+         "summary": "Created a minimal Spring Boot project in pom.xml and src/main/java/example/Application.java."},
+    ])
+    tools = WorkspaceTools(
+        root, WorkforceConfig(allow_write=True), writable=True,
+    )
+
+    result = EmployeeAgent(EMPLOYEES["python_developer"], model, tools, 5).execute(
+        Task(title="Create Spring Boot scaffold", description=(
+            "Create a minimal Spring Boot calculator base project in this empty workspace."
+        )),
+    )
+
+    assert result.status == "completed"
+    assert (root / "pom.xml").is_file()
+    assert (root / "src/main/java/example/Application.java").is_file()
+    assert all(action["tool"] == "write_file" for action in result.actions)
+    assert "workspace root listing is empty" in model.prompts[0]
+
+
 def test_agent_message_is_persisted_against_task(tmp_path):
     root = tmp_path / "repo"
     root.mkdir()

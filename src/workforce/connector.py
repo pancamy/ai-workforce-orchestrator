@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 from workforce.config import WorkforceConfig
@@ -11,10 +12,12 @@ from workforce.tools import WorkspaceTools
 class ProjectConnector:
     """Explicit repository connector; never discovers a target repository implicitly."""
 
-    def __init__(self, config: WorkforceConfig, worktree_root: Path | None = None):
+    def __init__(self, config: WorkforceConfig, worktree_root: Path | None = None, *,
+                 external_access_approval: Callable[[str, object], bool] | None = None):
         if config.project_path is None:
             raise ValueError("Set project_path explicitly before connecting a repository")
         self.config = config
+        self.external_access_approval = external_access_approval
         self.repository = config.project_path.expanduser().resolve(strict=True)
         self.worktree_root = (worktree_root or config.state_dir / "worktrees").expanduser().resolve()
         self.sandbox = (SandboxWorkspace(config.sandbox_image, timeout=config.command_timeout_seconds)
@@ -37,4 +40,5 @@ class ProjectConnector:
             raise ValueError("A task worktree cannot use sandbox and direct host execution simultaneously")
         selected_sandbox = sandbox if sandbox is not None else (None if direct_executor else self.sandbox)
         return WorkspaceTools(root, self.config, sandbox=selected_sandbox,
-                              direct_executor=direct_executor)
+                              direct_executor=direct_executor,
+                              external_access_approval=self.external_access_approval)

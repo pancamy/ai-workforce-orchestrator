@@ -401,6 +401,10 @@ class RepositoryInvestigator:
             result = None
             try:
                 if use_host:
+                    approval = getattr(self.tools, "external_access_approval", None)
+                    details = f"dynamic test profile={profile}, manifest={manifest}, cwd={cwd}"
+                    if not callable(approval) or not approval("host_tests", details):
+                        raise PermissionError("Host dynamic test profile was not approved for this operation")
                     cwd_path = (root / cwd).resolve(strict=True) if cwd != "." else root.resolve(strict=True)
                     if cwd_path != root.resolve(strict=True) and root.resolve(strict=True) not in cwd_path.parents:
                         raise PermissionError("Detected project directory escapes the configured repository")

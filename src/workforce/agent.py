@@ -78,7 +78,7 @@ def _tool_contracts(employee: Employee, database: Database | None,
     contracts = {
     "list_files": '{"path": string, relative directory; use "." for the workspace root}',
     "read_file": '{"path": string, exact file path from a successful list_files result}',
-    "write_file": '{"path": string, exact existing file path; "content": string, complete file contents}',
+    "write_file": '{"path": string, exact relative workspace path for an existing or new file; "content": string, complete file contents}',
     "run_tests": '{"path": string, relative path; use "." for all project tests}',
         "git_status": "{}",
     "git_diff": '{"staged": boolean}',
@@ -100,7 +100,8 @@ def _tool_contracts(employee: Employee, database: Database | None,
 
 class EmployeeAgent:
     _DIRECT_COMMAND_ROLES: ClassVar[set[str]] = {
-        "python_developer", "data_engineer", "ml_engineer", "qa_engineer", "devops_engineer",
+        "python_developer", "java_developer", "data_engineer", "ml_engineer", "qa_engineer",
+        "devops_engineer",
     }
 
     def __init__(self, employee: Employee, model: ModelProvider, tools: WorkspaceTools, max_steps: int,
@@ -304,15 +305,41 @@ class EmployeeAgent:
             observed_file_context = (
                 "Verified existing workspace paths from successful list_files output: "
                 + json.dumps(observed_files, ensure_ascii=True)
-                + ". Use an exact listed path for read_file/write_file; do not invent a path."
+                + (". Use an exact listed path for read_file. You may create new files with write_file only "
+                   "when the user explicitly requested a scaffold/new project; use paths and filenames "
+                   "appropriate to that requested framework, and keep them inside the workspace."
+                   if not observed_files else
+                   ". Use an exact listed path for read_file/write_file; do not invent existing paths. "
+                   "For an explicitly requested new project scaffold, you may create additional new files "
+                   "with write_file using framework-appropriate paths inside the workspace.")
                 if observed_files else
-                "No file listing is available yet. Use list_files with path '.' first; then use an exact returned path."
+                     ("The workspace root listing is empty. If the user explicitly requested a new project/scaffold, "
+                      + ("use run_command with the official generator for the explicitly requested language/framework "
+                          "when one is available; the CLI will ask for approval before each host operation. Do not "
+                          "hand-write generated boilerplate first. Then inspect generated files, implement the requested "
+                          "feature with write_file, and validate it. "
+                          if "run_command" in available_tools else
+                          "create the minimal framework-appropriate project files with write_file because no approved "
+                          "host generator is available, then validate it. ")
+                      + "Do not repeat list_files or wait for existing files. Otherwise, report that the project is "
+                      "empty and ask what should be created.")
             )
             if "write_file" in available_tools:
                 role_guidance = (
                     "For a code change, read the relevant file once, then use write_file with keys "
                     "path and content to provide the complete updated file; do not reread unchanged files. "
-                    "Run the relevant tests once changes are made, then report actual evidence with done."
+                    + ("For a requested new project/library in an empty workspace, prefer the official project "
+                       "generator or ecosystem package manager for the user's specified language/framework via "
+                       "run_command; do not recreate generated boilerplate or third-party libraries by hand. "
+                       "The CLI will request fresh approval for each host operation; if declined, do not retry "
+                       "or bypass approval. After generation/install, inspect its actual output and use write_file "
+                       "for the requested feature. "
+                       if "run_command" in available_tools else
+                       "For a requested new project/scaffold in an empty workspace, create the minimal complete "
+                       "project files requested using write_file because no host generator is available. ")
+                    + "Do not keep listing the empty directory, and do not claim a framework build/test passed "
+                    "unless you actually ran it. Run the relevant available tests once changes are made, then "
+                    "report evidence with done."
                 )
             elif "run_tests" in available_tools:
                 role_guidance = (
@@ -354,9 +381,24 @@ class EmployeeAgent:
                     "For a task whose objective asks to implement, fix, repair, add, or change code, "
                     "repository listing/search/reading is only reconnaissance: do not choose done until "
                     "you have made a concrete source/test change with write_file or a bounded argv command, "
-                    "and then run the requested focused tests. If evidence shows a safe fix is impossible, "
+                    "and then run the requested focused tests. For an explicitly requested new project "
+                    "scaffold in an empty workspace, prefer the requested ecosystem's official generator "
+                    "through run_command when available, then use write_file for feature-specific changes; no "
+                    "pre-existing file read is required. If evidence shows a safe fix is impossible, "
                     "explain the exact blocking verifier and return incomplete rather than claiming completion."
                 )
+                if "run_command" in available_tools:
+                    role_guidance += (
+                        " LANGUAGE-AGNOSTIC PROJECT AND DEPENDENCY ACCESS: this workforce supports the language "
+                        "and framework explicitly requested by the user; do not default to Python or Java when "
+                        "another ecosystem was requested. For a new app/library or missing dependency, prefer "
+                        "that ecosystem's official project generator or package manager (for example dotnet new, "
+                        "cargo, npm create, Django's startproject, or Spring Initializr) instead of hand-writing "
+                        "generated boilerplate or copying library source. Use run_command with a non-interactive "
+                        "argv; each operation triggers its own user confirmation and may download third-party "
+                        "code. If refused or unavailable, stop and report that rather than trying another network "
+                        "route. Sandbox mode has no network."
+                    )
             def make_prompt(task_id: str, title: str, objective: str, project: str,
                             recent: str, memory: str, tools: str = allowed_tools,
                             current_step: int = step + 1, contracts: str = tool_contracts,

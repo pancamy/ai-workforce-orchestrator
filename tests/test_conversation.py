@@ -87,6 +87,29 @@ def test_model_implementation_guess_is_overridden_for_advice_question():
     assert result.category is IntentCategory.FOLLOW_UP
 
 
+def test_spring_boot_scaffold_request_overrides_read_only_model_classification():
+    model = RoutingModel(IntentCategory.CODE_INVESTIGATION)
+    request = (
+        "saat ini aku ingin mengembangkan aplikasi menggunakan spring boot tentang "
+        "perhitungan kalkulator, nah pertama aku ingin kamu bantu buatkan base project spring-boot ya"
+    )
+
+    result = ConversationalIntelligence(model).classify(request)
+
+    assert result.category is IntentCategory.CODE_IMPLEMENTATION
+
+
+@pytest.mark.parametrize("objective", [
+    "Bantu buatkan base project Spring Boot.",
+    "Aku ingin mengembangkan aplikasi kalkulator.",
+    "Please help me create a base project.",
+])
+def test_explicit_project_creation_phrases_route_to_implementation(objective):
+    assert ConversationalIntelligence._explicit_intent(objective, has_context=False) is (
+        IntentCategory.CODE_IMPLEMENTATION
+    )
+
+
 def test_failed_investigation_response_does_not_use_generic_model_answer():
     model = RoutingModel(response="A stock prediction system typically uses LSTM.")
     evidence = (

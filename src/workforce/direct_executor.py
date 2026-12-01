@@ -104,7 +104,7 @@ class DirectHostExecutor:
             return "."
         parts = [part for part in value.split("/") if part not in {"", "."}]
         protected_names = {
-            ".git", ".workforce", ".ssh", "config", "settings", ".venv", "venv", "env",
+            ".git", ".workforce", ".DS_Store", ".ssh", "config", "settings", ".venv", "venv", "env",
             "node_modules", ".tox", ".pytest_cache", "__pycache__", "data", "artifacts",
             "backups", "logs", "command_outputs",
         }

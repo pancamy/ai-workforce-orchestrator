@@ -32,8 +32,9 @@ class Director:
             lowered,
         )
         change_intent = re.search(
-            r"\b(?:fix|repair|correct|implement|add|update|change|refactor|create|remove|"
-            r"perbaiki|ubah|tambah|buat|hapus|implementasikan)\b",
+            r"\b(?:fix|repair|correct|implement|add|update|change|refactor|create|remove|build|"
+            r"generate|scaffold|perbaiki|ubah|tambah|buat|buatkan|membuat|bikin|bikinkan|"
+            r"mengembangkan|implementasikan)\b",
             lowered,
         )
         return bool(analysis_intent and not change_intent)
@@ -54,7 +55,7 @@ class Director:
                 + ("This is strictly read-only: assign software_architect, do not propose edits, implementation, tests, commits, or deployment. "
                     "The executor will enforce read-only tools regardless of your plan. " if read_only else "")
                 +
-            "The workflow automatically performs independent code review and pytest QA; "
+            "The workflow automatically performs independent code review and project-appropriate QA; "
             "do not create separate code_reviewer or qa_engineer tasks for the same change. "
             "never add changes when the objective says not to modify. "
             "Dependencies are 0-indexed integers referring only to earlier tasks: "
@@ -120,6 +121,8 @@ class Director:
     @staticmethod
     def _implementation_role(objective: str) -> str:
         lowered = objective.lower()
+        if any(term in lowered for term in ("spring boot", "spring-boot", "java", "maven")):
+            return "java_developer"
         if any(term in lowered for term in ("stock", "forex", "prediction", "forecast",
                                              "model", "training", "machine learning")):
             return "ml_engineer"
@@ -133,7 +136,8 @@ class Director:
     def _collapse_single_task(cls, objective: str, tasks: list[Task]) -> list[Task]:
         """Turn a multi-role direct-repository plan into one implementation assignment."""
         role = cls._implementation_role(objective)
-        implementation_roles = {"python_developer", "data_engineer", "ml_engineer", "devops_engineer"}
+        implementation_roles = {"python_developer", "java_developer", "data_engineer",
+                    "ml_engineer", "devops_engineer"}
         candidates = [task for task in tasks if task.role in implementation_roles]
         selected = next((task for task in candidates if task.role == role), None)
         if selected is None and candidates:
@@ -172,8 +176,9 @@ class Director:
             "why", "cari tahu", "pelajari", "analisa", "analisis", "pahami", "kenapa",
         ))
         modification_request = bool(re.search(
-            r"\b(fix|repair|correct|implement|add|update|change|refactor|create|remove|"
-            r"perbaiki|ubah|tambah|buat|hapus|implementasikan)\b",
+            r"\b(fix|repair|correct|implement|add|update|change|refactor|create|remove|build|"
+            r"generate|scaffold|perbaiki|ubah|tambah|buat|buatkan|membuat|bikin|bikinkan|"
+            r"mengembangkan|implementasikan)\b",
             lowered,
         ))
         if analysis_request and not modification_request:
@@ -183,6 +188,8 @@ class Director:
             role = "ml_engineer"
         elif any(term in lowered for term in ("data pipeline", "dataset", "schema", "migration")):
             role = "data_engineer"
+        elif any(term in lowered for term in ("spring boot", "spring-boot", "java", "maven")):
+            role = "java_developer"
         else:
             role = "python_developer"
         title = " ".join(objective.split())[:72] or "Execute requested task"
@@ -252,7 +259,8 @@ class Director:
         )
         if not change_request or len(tasks) < 2:
             return tasks
-        implementation_roles = {"python_developer", "data_engineer", "ml_engineer", "devops_engineer"}
+        implementation_roles = {"python_developer", "java_developer", "data_engineer",
+                    "ml_engineer", "devops_engineer"}
         workflow_roles = implementation_roles | {"software_architect", "qa_engineer", "code_reviewer"}
         if any(task.role not in workflow_roles for task in tasks):
             return tasks

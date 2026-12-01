@@ -134,6 +134,16 @@ def test_director_keeps_explicit_implementation_request_writable():
     assert not Director.is_read_only_objective(objective)
 
 
+def test_director_keeps_long_form_indonesian_scaffold_request_writable():
+    objective = (
+        "saat ini aku ingin mengembangkan aplikasi menggunakan spring boot tentang "
+        "perhitungan kalkulator, nah pertama aku ingin kamu bantu buatkan base project spring-boot ya"
+    )
+
+    assert not Director.is_read_only_objective(objective)
+    assert Director._implementation_role(objective) == "java_developer"
+
+
 def test_director_direct_mode_collapses_stock_activation_work_into_one_ml_task():
     model = FakeModel({"tasks": [
         {"title": "Inspect registry", "description": "Trace the promotion guard.",
