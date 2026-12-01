@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from workforce import sandbox_workspace as sandbox
+from workforce.execution import sandbox_workspace as sandbox
 
 IMAGE = "python@sha256:" + "a" * 64
 

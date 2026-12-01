@@ -1,6 +1,6 @@
 import pytest
 
-from workforce.config import WorkforceConfig
+from workforce.core.config import WorkforceConfig
 
 
 def test_defaults_are_deny_by_default(tmp_path):

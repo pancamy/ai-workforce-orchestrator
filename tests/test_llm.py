@@ -4,9 +4,9 @@ from unittest.mock import Mock
 import pytest
 from pydantic import ValidationError
 
-from workforce.config import WorkforceConfig, local_ollama_url
-from workforce.hardware import HardwareInfo, detect_hardware
-from workforce.llm import OllamaProvider, parse_json_response
+from workforce.core.config import WorkforceConfig, local_ollama_url
+from workforce.core.hardware import HardwareInfo, detect_hardware
+from workforce.core.llm import OllamaProvider, parse_json_response
 
 
 @pytest.fixture(autouse=True)
@@ -25,7 +25,7 @@ def client(monkeypatch):
     instance = Mock()
     instance.chat.return_value = SimpleNamespace(message=SimpleNamespace(content='{"ok":true}'))
     factory = Mock(return_value=instance)
-    monkeypatch.setattr("workforce.llm.ollama.Client", factory)
+    monkeypatch.setattr("workforce.core.llm.ollama.Client", factory)
     return factory, instance
 
 
@@ -157,35 +157,35 @@ def test_parse_json_validation():
 
 
 def test_hardware_detection_macos(monkeypatch):
-    monkeypatch.setattr("workforce.hardware.sys.platform", "darwin")
+    monkeypatch.setattr("workforce.core.hardware.sys.platform", "darwin")
     run = Mock(return_value=SimpleNamespace(stdout="8589934592\n"))
-    monkeypatch.setattr("workforce.hardware.subprocess.run", run)
-    monkeypatch.setattr("workforce.hardware.os.cpu_count", lambda: 8)
-    monkeypatch.delattr("workforce.hardware.os.sched_getaffinity", raising=False)
+    monkeypatch.setattr("workforce.core.hardware.subprocess.run", run)
+    monkeypatch.setattr("workforce.core.hardware.os.cpu_count", lambda: 8)
+    monkeypatch.delattr("workforce.core.hardware.os.sched_getaffinity", raising=False)
     assert detect_hardware() == HardwareInfo(8589934592, 8)
     assert run.call_args.args[0] == ["/usr/sbin/sysctl", "-n", "hw.memsize"]
 
 
 def test_hardware_detection_linux_and_affinity(monkeypatch):
-    monkeypatch.setattr("workforce.hardware.sys.platform", "linux")
-    monkeypatch.setattr("workforce.hardware.os.sysconf",
+    monkeypatch.setattr("workforce.core.hardware.sys.platform", "linux")
+    monkeypatch.setattr("workforce.core.hardware.os.sysconf",
                         lambda key: {"SC_PHYS_PAGES": 100, "SC_PAGE_SIZE": 4096}[key])
-    monkeypatch.setattr("workforce.hardware.os.sched_getaffinity", lambda _: {1, 2}, raising=False)
+    monkeypatch.setattr("workforce.core.hardware.os.sched_getaffinity", lambda _: {1, 2}, raising=False)
     assert detect_hardware() == HardwareInfo(409600, 2)
 
 
 def test_hardware_detection_fails_safely(monkeypatch):
-    monkeypatch.setattr("workforce.hardware.sys.platform", "darwin")
-    monkeypatch.setattr("workforce.hardware.subprocess.run", Mock(side_effect=OSError("unavailable")))
-    monkeypatch.delattr("workforce.hardware.os.sched_getaffinity", raising=False)
-    monkeypatch.setattr("workforce.hardware.os.cpu_count", lambda: None)
+    monkeypatch.setattr("workforce.core.hardware.sys.platform", "darwin")
+    monkeypatch.setattr("workforce.core.hardware.subprocess.run", Mock(side_effect=OSError("unavailable")))
+    monkeypatch.delattr("workforce.core.hardware.os.sched_getaffinity", raising=False)
+    monkeypatch.setattr("workforce.core.hardware.os.cpu_count", lambda: None)
     assert detect_hardware() == HardwareInfo(None, None)
 
 
 def test_hardware_detection_sysconf_and_affinity_failure(monkeypatch):
-    monkeypatch.setattr("workforce.hardware.sys.platform", "linux")
-    monkeypatch.setattr("workforce.hardware.os.sysconf", Mock(side_effect=ValueError("unknown")))
-    monkeypatch.setattr("workforce.hardware.os.sched_getaffinity", Mock(side_effect=OSError()),
+    monkeypatch.setattr("workforce.core.hardware.sys.platform", "linux")
+    monkeypatch.setattr("workforce.core.hardware.os.sysconf", Mock(side_effect=ValueError("unknown")))
+    monkeypatch.setattr("workforce.core.hardware.os.sched_getaffinity", Mock(side_effect=OSError()),
                         raising=False)
-    monkeypatch.setattr("workforce.hardware.os.cpu_count", lambda: 4)
+    monkeypatch.setattr("workforce.core.hardware.os.cpu_count", lambda: 4)
     assert detect_hardware() == HardwareInfo(None, 4)

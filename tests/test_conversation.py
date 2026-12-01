@@ -3,12 +3,12 @@ from pathlib import Path
 
 import pytest
 
-from workforce.conversation import (
+from workforce.persistence.conversation import (
     ConversationalIntelligence,
     IntentCategory,
     format_conversation_context,
 )
-from workforce.database import Database
+from workforce.persistence.database import Database
 
 
 class RoutingModel:

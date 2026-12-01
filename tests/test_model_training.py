@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from workforce.model_training import ModelTrainer, ModelTrainingError
+from workforce.training.model_training import ModelTrainer, ModelTrainingError
 
 
 @pytest.fixture

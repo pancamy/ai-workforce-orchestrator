@@ -3,7 +3,7 @@ import json
 from typer.testing import CliRunner
 
 from workforce import cli
-from workforce.sandbox_lab import LabResult, SandboxLabError
+from workforce.execution.sandbox_lab import LabResult, SandboxLabError
 
 
 def test_sandbox_check_success_does_not_enable_workflow(monkeypatch):

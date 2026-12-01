@@ -1,4 +1,4 @@
-from workforce.employees import EMPLOYEES
+from workforce.core.employees import EMPLOYEES
 
 
 def test_all_required_employee_roles_are_registered():

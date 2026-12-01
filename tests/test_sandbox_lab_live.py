@@ -5,7 +5,7 @@ import os
 
 import pytest
 
-from workforce.sandbox_lab import run_python
+from workforce.execution.sandbox_lab import run_python
 
 IMAGE = os.environ.get("WORKFORCE_SANDBOX_LAB_IMAGE")
 pytestmark = pytest.mark.skipif(

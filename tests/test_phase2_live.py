@@ -10,17 +10,17 @@ import pytest
 from typer.testing import CliRunner
 
 from workforce import cli
-from workforce.agent import EmployeeAgent
-from workforce.config import WorkforceConfig
-from workforce.connector import ProjectConnector
-from workforce.database import Database
-from workforce.director import Director
-from workforce.employees import EMPLOYEES
-from workforce.graph import WorkforceGraph
-from workforce.llm import OllamaProvider, parse_json_response
-from workforce.sandbox_workspace import SandboxWorkspace
-from workforce.schemas import Task
-from workforce.tools import WorkspaceTools
+from workforce.core.config import WorkforceConfig
+from workforce.core.employees import EMPLOYEES
+from workforce.core.llm import OllamaProvider, parse_json_response
+from workforce.core.schemas import Task
+from workforce.execution.sandbox_workspace import SandboxWorkspace
+from workforce.execution.tools import WorkspaceTools
+from workforce.orchestration.agent import EmployeeAgent
+from workforce.orchestration.connector import ProjectConnector
+from workforce.orchestration.director import Director
+from workforce.orchestration.graph import WorkforceGraph
+from workforce.persistence.database import Database
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("WORKFORCE_LIVE_TEST") != "1",

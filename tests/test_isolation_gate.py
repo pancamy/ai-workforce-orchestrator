@@ -4,10 +4,10 @@ import pytest
 from typer.testing import CliRunner
 
 from workforce import cli
-from workforce.config import WorkforceConfig
-from workforce.database import Database
-from workforce.git_worktree import GitWorktrees
-from workforce.tools import WorkspaceTools
+from workforce.core.config import WorkforceConfig
+from workforce.execution.tools import WorkspaceTools
+from workforce.persistence.database import Database
+from workforce.repository.git_worktree import GitWorktrees
 
 
 def test_repository_commands_fail_closed_without_starting_process(tmp_path, monkeypatch):
@@ -26,7 +26,7 @@ def test_repository_commands_fail_closed_without_starting_process(tmp_path, monk
 
 
 def test_graph_refuses_to_plan_without_validated_isolation(tmp_path):
-    from workforce.graph import WorkforceGraph
+    from workforce.orchestration.graph import WorkforceGraph
 
     class Director:
         def plan(self, objective):
@@ -63,7 +63,7 @@ def test_cli_sandbox_mode_requires_digest_image_before_acquiring_or_planning_run
 
 
 def test_isolation_gate_accepts_only_digest_pinned_image(monkeypatch):
-    from workforce.isolation import require_isolated_execution
+    from workforce.core.isolation import require_isolated_execution
 
     image = "sha256:" + "a" * 64
     assert require_isolated_execution(image) == image

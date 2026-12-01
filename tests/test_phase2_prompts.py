@@ -4,10 +4,10 @@ import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from workforce.agent import EmployeeAgent
-from workforce.director import Director
-from workforce.employees import EMPLOYEES
-from workforce.schemas import Task
+from workforce.core.employees import EMPLOYEES
+from workforce.core.schemas import Task
+from workforce.orchestration.agent import EmployeeAgent
+from workforce.orchestration.director import Director
 
 
 def test_read_only_director_plan_is_deterministic_and_preserves_objective():

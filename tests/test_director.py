@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from workforce.director import Director
+from workforce.orchestration.director import Director
 
 
 class FakeModel:

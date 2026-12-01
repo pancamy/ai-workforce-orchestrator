@@ -3,12 +3,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from workforce.agent import EmployeeAgent
-from workforce.config import WorkforceConfig
-from workforce.database import Database
-from workforce.employees import EMPLOYEES
-from workforce.schemas import Message, Task
-from workforce.tools import WorkspaceTools
+from workforce.core.config import WorkforceConfig
+from workforce.core.employees import EMPLOYEES
+from workforce.core.schemas import Message, Task
+from workforce.execution.tools import WorkspaceTools
+from workforce.orchestration.agent import EmployeeAgent
+from workforce.persistence.database import Database
 
 
 class ScriptedModel:

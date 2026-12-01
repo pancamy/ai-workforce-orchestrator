@@ -7,25 +7,25 @@ from pathlib import Path
 
 import pytest
 
-import workforce.sandbox_workspace as sandbox_module
-from workforce.config import WorkforceConfig
-from workforce.connector import ProjectConnector
-from workforce.database import Database
-from workforce.director import Director
-from workforce.graph import WorkforceGraph
-from workforce.sandbox_workspace import SandboxResult, SandboxWorkspaceError
-from workforce.schemas import Message, Task
-from workforce.tools import WorkspaceTools
+import workforce.execution.sandbox_workspace as sandbox_module
+from workforce.core.config import WorkforceConfig
+from workforce.core.schemas import Message, Task
+from workforce.execution.sandbox_workspace import SandboxResult, SandboxWorkspaceError
+from workforce.execution.tools import WorkspaceTools
+from workforce.orchestration.connector import ProjectConnector
+from workforce.orchestration.director import Director
+from workforce.orchestration.graph import WorkforceGraph
+from workforce.persistence.database import Database
 
 TEST_IMAGE = "sha256:" + "a" * 64
 
 @pytest.fixture(autouse=True)
 def mock_sandbox_backend(monkeypatch):
     """Emulate the fixed backend only against test-created repository snapshots."""
-    monkeypatch.setattr("workforce.sandbox_workspace.SandboxWorkspace.verify_runtime",
+    monkeypatch.setattr("workforce.execution.sandbox_workspace.SandboxWorkspace.verify_runtime",
                         lambda self: {"git": "git version test", "python": "python3", "pytest": "available"})
 
-    monkeypatch.setattr("workforce.sandbox_workspace.SandboxWorkspace.verify_runtime",
+    monkeypatch.setattr("workforce.execution.sandbox_workspace.SandboxWorkspace.verify_runtime",
                         lambda self: {"git": "git version test", "python": "python3", "pytest": "available"})
 
     def run_operation(workspace, image, operation, *, timeout=120, **arguments):
@@ -90,7 +90,7 @@ def mock_sandbox_backend(monkeypatch):
         return SandboxResult(operation, completed.stdout, completed.stderr, completed.returncode,
                              False, False, False, "mock-workforce-sandbox")
 
-    monkeypatch.setattr("workforce.sandbox_workspace.run_operation", run_operation)
+    monkeypatch.setattr("workforce.execution.sandbox_workspace.run_operation", run_operation)
 
 
 class ScriptedModel:
@@ -228,7 +228,7 @@ def test_opt_in_publishes_verified_patch_to_new_source_branch_only(tmp_path):
 
 
 def test_direct_worktree_mode_runs_task_on_host_linked_branch(tmp_path, monkeypatch):
-    from workforce.direct_executor import DirectHostExecutor
+    from workforce.execution.direct_executor import DirectHostExecutor
 
     monkeypatch.setattr(DirectHostExecutor, "_project_python", lambda self: sys.executable)
     repo = tmp_path / "direct-project"
@@ -276,7 +276,7 @@ def test_direct_worktree_mode_runs_task_on_host_linked_branch(tmp_path, monkeypa
 
 
 def test_direct_checkout_mode_runs_in_configured_repository_and_branches_in_place(tmp_path, monkeypatch):
-    from workforce.direct_executor import DirectHostExecutor
+    from workforce.execution.direct_executor import DirectHostExecutor
 
     monkeypatch.setattr(DirectHostExecutor, "_project_python", lambda self: sys.executable)
     repo = tmp_path / "direct-checkout-project"
@@ -327,7 +327,7 @@ def test_direct_checkout_mode_runs_in_configured_repository_and_branches_in_plac
                              if event["kind"] == "repository_checkpoint_failed"), None)
     assert "repository_checkpoint_id" in outcome, checkpoint_event
     checkpoint_id = outcome["repository_checkpoint_id"]
-    from workforce.checkpoints import RepositoryCheckpoints
+    from workforce.persistence.checkpoints import RepositoryCheckpoints
 
     checkpoint = RepositoryCheckpoints(repo, database).load(checkpoint_id)
     assert checkpoint["branch"] == task.branch
@@ -347,7 +347,7 @@ def test_direct_checkout_mode_runs_in_configured_repository_and_branches_in_plac
 
 
 def test_analysis_only_run_stays_on_active_branch_and_never_writes_or_runs_qa(tmp_path, monkeypatch):
-    from workforce.direct_executor import DirectHostExecutor
+    from workforce.execution.direct_executor import DirectHostExecutor
 
     monkeypatch.setattr(DirectHostExecutor, "_project_python", lambda self: sys.executable)
     repo = tmp_path / "read-only-analysis"
@@ -473,7 +473,7 @@ def test_employee_exception_persists_failed_status(tmp_path):
     assert task.status == "failed"
     assert "inference unavailable" in task.error
     assert not database.pending_approvals()
-    from workforce.checkpoints import RepositoryCheckpoints
+    from workforce.persistence.checkpoints import RepositoryCheckpoints
 
     checkpoint = RepositoryCheckpoints(repo, database).latest()
     assert checkpoint is not None
@@ -551,7 +551,7 @@ def test_planner_receives_new_objective_without_checkpoint_task_text(tmp_path):
         def plan(self, objective, *, single_task=False, read_only=False):
             self.received = objective
             self.received_read_only = read_only
-            from workforce.schemas import Task
+            from workforce.core.schemas import Task
             return [Task(title="Study project", description=objective, role="software_architect")]
 
     planner = Planner()
@@ -598,7 +598,7 @@ def test_workflow_cancellation_after_model_response_blocks_write(tmp_path):
     assert result["cancelled"] is True
     assert task.status == "cancelled"
     assert not any((state / "worktrees").glob("*/source/note.txt"))
-    from workforce.schemas import WorkflowStatus
+    from workforce.core.schemas import WorkflowStatus
     database.finalize_run(run.id, token, WorkflowStatus.CANCELLED)
 
 

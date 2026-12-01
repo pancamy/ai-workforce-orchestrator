@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from workforce.project_publisher import ProjectBranchPublisher, ProjectPublishError
+from workforce.repository.project_publisher import ProjectBranchPublisher, ProjectPublishError
 
 
 def run_git(repo: Path, *args: str, check: bool = True) -> bytes:

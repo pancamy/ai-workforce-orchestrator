@@ -12,4 +12,4 @@ berlisensi sesuai, bebas rahasia, dan memiliki test yang benar-benar independen.
 
 Dari direktori root proyek, dataset dapat dipilih dengan opsi `--dataset examples/model-training`
 pada `workforce model-training train`. Perintah ini tetap melatih model sungguhan dan membutuhkan
-resource, unduhan model, serta layanan yang dijelaskan dalam [panduan training](../../docs/guides/MODEL_TRAINING.md).
+resource, unduhan model, serta layanan yang dijelaskan dalam [panduan training](../../docs/guides/model-training.md).

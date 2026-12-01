@@ -10,9 +10,9 @@ import pytest
 from typer.testing import CliRunner
 
 from workforce import cli
-from workforce.config import WorkforceConfig
-from workforce.database import Database, RunAlreadyActive, RunNotActive
-from workforce.schemas import ApprovalRequest, Message, Task, TaskStatus, WorkflowStatus
+from workforce.core.config import WorkforceConfig
+from workforce.core.schemas import ApprovalRequest, Message, Task, TaskStatus, WorkflowStatus
+from workforce.persistence.database import Database, RunAlreadyActive, RunNotActive
 
 
 def _lock_contender(path, start, ready, outcomes):

@@ -1,9 +1,9 @@
 from typer.testing import CliRunner
 
 from workforce import cli
-from workforce.config import WorkforceConfig
-from workforce.database import Database
-from workforce.schemas import ApprovalRequest, Task, TaskStatus
+from workforce.core.config import WorkforceConfig
+from workforce.core.schemas import ApprovalRequest, Task, TaskStatus
+from workforce.persistence.database import Database
 
 
 def test_approval_does_not_claim_automated_qa_passed(tmp_path, monkeypatch):

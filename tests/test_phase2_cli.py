@@ -10,10 +10,10 @@ import typer
 from typer.testing import CliRunner
 
 from workforce import cli
-from workforce.checkpoints import RepositoryCheckpoints
-from workforce.config import WorkforceConfig
-from workforce.database import Database
-from workforce.schemas import ApprovalRequest, Task, TaskStatus, WorkflowStatus
+from workforce.core.config import WorkforceConfig
+from workforce.core.schemas import ApprovalRequest, Task, TaskStatus, WorkflowStatus
+from workforce.persistence.checkpoints import RepositoryCheckpoints
+from workforce.persistence.database import Database
 
 TEST_IMAGE = "sha256:" + "b" * 64
 
@@ -270,7 +270,7 @@ def test_stop_and_recovery_persist_across_cli_invocations(setup_cli):
     assert Database(path).active_run().id == run.id
     assert runner.invoke(cli.app, ["recover", run.id], input="y\n").exit_code == 0
     assert Database(path).get_run(run.id).status == WorkflowStatus.ABANDONED
-    from workforce.database import RunNotActive
+    from workforce.persistence.database import RunNotActive
     with pytest.raises(RunNotActive):
         Database(path).finalize_run(run.id, token, WorkflowStatus.COMPLETED)
     assert Database(path).active_run() is None

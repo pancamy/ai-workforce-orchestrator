@@ -7,17 +7,22 @@ from unittest.mock import Mock
 import pytest
 from pydantic import ValidationError
 
-from workforce.agent import EmployeeAgent
-from workforce.config import WorkforceConfig
-from workforce.connector import ProjectConnector
-from workforce.database import Database
-from workforce.director import Director
-from workforce.employees import EMPLOYEES
-from workforce.graph import WorkforceGraph
-from workforce.hardware import HardwareInfo, recommend_resources
-from workforce.llm import BudgetedModelProvider, BudgetExceededError, OllamaProvider, WorkflowBudget
-from workforce.sandbox_workspace import SandboxResult
-from workforce.schemas import Task, ToolResult
+from workforce.core.config import WorkforceConfig
+from workforce.core.employees import EMPLOYEES
+from workforce.core.hardware import HardwareInfo, recommend_resources
+from workforce.core.llm import (
+    BudgetedModelProvider,
+    BudgetExceededError,
+    OllamaProvider,
+    WorkflowBudget,
+)
+from workforce.core.schemas import Task, ToolResult
+from workforce.execution.sandbox_workspace import SandboxResult
+from workforce.orchestration.agent import EmployeeAgent
+from workforce.orchestration.connector import ProjectConnector
+from workforce.orchestration.director import Director
+from workforce.orchestration.graph import WorkforceGraph
+from workforce.persistence.database import Database
 
 
 @pytest.fixture
@@ -28,7 +33,7 @@ def provider(monkeypatch, tmp_path):
         monkeypatch.delenv(key, raising=False)
     client = Mock()
     client.chat.return_value = SimpleNamespace(message=SimpleNamespace(content='{"ok":true}'))
-    monkeypatch.setattr("workforce.llm.ollama.Client", Mock(return_value=client))
+    monkeypatch.setattr("workforce.core.llm.ollama.Client", Mock(return_value=client))
     model = OllamaProvider("http://localhost", "test", context_tokens=256, output_tokens=10,
                            max_input_bytes=100, max_output_bytes=100)
     return model, client
@@ -45,7 +50,7 @@ def test_hardware_recommendations(memory, cpus, context, threads):
 
 
 def test_defaults_and_explicit_settings(monkeypatch, tmp_path):
-    monkeypatch.setattr("workforce.config.detect_hardware", lambda: HardwareInfo(None, None))
+    monkeypatch.setattr("workforce.core.config.detect_hardware", lambda: HardwareInfo(None, None))
     assert WorkforceConfig().ollama_context_tokens == 2048
     explicit = WorkforceConfig(ollama_context_tokens=16384, ollama_output_tokens=4096,
                                ollama_num_threads=6, workflow_max_model_calls=7,
@@ -244,8 +249,8 @@ def test_shared_wrapper_covers_planning_execution_and_review(provider, tmp_path,
         return SandboxResult(operation, outputs.get(operation, b""), b"", 0, False, False,
                              False, "mock-container")
 
-    monkeypatch.setattr("workforce.sandbox_workspace.run_operation", fake_run_operation)
-    monkeypatch.setattr("workforce.sandbox_workspace.SandboxWorkspace.verify_runtime",
+    monkeypatch.setattr("workforce.execution.sandbox_workspace.run_operation", fake_run_operation)
+    monkeypatch.setattr("workforce.execution.sandbox_workspace.SandboxWorkspace.verify_runtime",
                         lambda self: {"git": "git version test", "python": "python3", "pytest": "available"})
     shared = model.for_run(config)
     database = Database(config.state_dir / "workforce.sqlite3")

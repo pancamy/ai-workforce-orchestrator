@@ -1,0 +1,1 @@
+"""Core configuration, models, and runtime primitives."""

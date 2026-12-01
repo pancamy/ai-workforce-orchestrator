@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from workforce import sandbox_lab as lab
+from workforce.execution import sandbox_lab as lab
 
 IMAGE = "python@sha256:" + "a" * 64
 

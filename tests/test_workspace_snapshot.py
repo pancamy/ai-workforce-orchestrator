@@ -3,7 +3,7 @@ import stat
 
 import pytest
 
-from workforce.workspace_snapshot import SnapshotLimits, snapshot_workspace
+from workforce.repository.workspace_snapshot import SnapshotLimits, snapshot_workspace
 
 
 def _private_root(path):
@@ -121,7 +121,7 @@ def test_snapshot_refuses_existing_destination_and_non_private_workspace_root(tm
 
 
 def test_snapshot_detects_root_swap_without_following_replacement(tmp_path, monkeypatch):
-    import workforce.workspace_snapshot as snapshot_module
+    import workforce.repository.workspace_snapshot as snapshot_module
 
     source = tmp_path / "repo"
     source.mkdir()

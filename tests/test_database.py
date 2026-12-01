@@ -2,8 +2,8 @@ from pathlib import Path
 
 import pytest
 
-from workforce.database import Database
-from workforce.schemas import Message, Task
+from workforce.core.schemas import Message, Task
+from workforce.persistence.database import Database
 
 
 def test_tasks_and_messages_survive_reopen(tmp_path: Path):

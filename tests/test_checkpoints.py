@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from workforce.checkpoints import CheckpointError, RepositoryCheckpoints
-from workforce.database import Database
+from workforce.persistence.checkpoints import CheckpointError, RepositoryCheckpoints
+from workforce.persistence.database import Database
 
 
 def private_repo(tmp_path: Path) -> Path:

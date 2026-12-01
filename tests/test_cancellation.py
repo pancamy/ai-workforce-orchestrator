@@ -8,11 +8,11 @@ import pytest
 from typer.testing import CliRunner
 
 from workforce import cli
-from workforce.agent import EmployeeAgent
-from workforce.config import WorkforceConfig
-from workforce.database import Database, RunAlreadyActive, RunNotActive
-from workforce.employees import EMPLOYEES
-from workforce.schemas import Task, ToolResult, WorkflowStatus
+from workforce.core.config import WorkforceConfig
+from workforce.core.employees import EMPLOYEES
+from workforce.core.schemas import Task, ToolResult, WorkflowStatus
+from workforce.orchestration.agent import EmployeeAgent
+from workforce.persistence.database import Database, RunAlreadyActive, RunNotActive
 
 TEST_IMAGE = "sha256:" + "a" * 64
 

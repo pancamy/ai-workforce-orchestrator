@@ -15,26 +15,27 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from workforce import __version__, isolation
-from workforce.checkpoints import CheckpointError, RepositoryCheckpoints
-from workforce.config import WorkforceConfig
-from workforce.connector import ProjectConnector
-from workforce.conversation import (
+from workforce import __version__
+from workforce.core import isolation
+from workforce.core.config import WorkforceConfig
+from workforce.core.employees import EMPLOYEES
+from workforce.core.hardware import detect_hardware
+from workforce.core.llm import OllamaProvider
+from workforce.core.schemas import TaskStatus, WorkflowStatus, utc_now
+from workforce.execution.direct_executor import DirectCheckoutBranches
+from workforce.execution.sandbox_lab import SandboxLabError, run_python
+from workforce.execution.sandbox_workspace import SandboxWorkspace, SandboxWorkspaceError
+from workforce.orchestration.connector import ProjectConnector
+from workforce.orchestration.director import Director
+from workforce.orchestration.graph import WorkforceGraph
+from workforce.persistence.checkpoints import CheckpointError, RepositoryCheckpoints
+from workforce.persistence.conversation import (
     ConversationalIntelligence,
     IntentCategory,
     format_conversation_context,
 )
-from workforce.database import Database, RunAlreadyActive
-from workforce.direct_executor import DirectCheckoutBranches
-from workforce.director import Director
-from workforce.employees import EMPLOYEES
-from workforce.graph import WorkforceGraph
-from workforce.hardware import detect_hardware
-from workforce.llm import OllamaProvider
-from workforce.model_training import ModelTrainer, ModelTrainingError
-from workforce.sandbox_lab import SandboxLabError, run_python
-from workforce.sandbox_workspace import SandboxWorkspace, SandboxWorkspaceError
-from workforce.schemas import TaskStatus, WorkflowStatus, utc_now
+from workforce.persistence.database import Database, RunAlreadyActive
+from workforce.training.model_training import ModelTrainer, ModelTrainingError
 
 app = typer.Typer(name="workforce", help="Local autonomous AI software workforce", no_args_is_help=True)
 console = Console()

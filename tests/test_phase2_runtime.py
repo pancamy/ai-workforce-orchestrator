@@ -7,17 +7,17 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
-from workforce.agent import EmployeeAgent
-from workforce.database import Database
-from workforce.employees import EMPLOYEES
-from workforce.llm import (
+from workforce.core.employees import EMPLOYEES
+from workforce.core.llm import (
     BudgetedModelProvider,
     BudgetExceededError,
     OllamaProvider,
     WorkflowBudget,
     parse_json_response,
 )
-from workforce.schemas import Message, Task, ToolResult
+from workforce.core.schemas import Message, Task, ToolResult
+from workforce.orchestration.agent import EmployeeAgent
+from workforce.persistence.database import Database
 
 
 @pytest.fixture
@@ -25,7 +25,7 @@ def provider(monkeypatch):
     client = Mock()
     client.chat.return_value = SimpleNamespace(message=SimpleNamespace(content='{"ok": true}'))
     factory = Mock(return_value=client)
-    monkeypatch.setattr("workforce.llm.ollama.Client", factory)
+    monkeypatch.setattr("workforce.core.llm.ollama.Client", factory)
     model = OllamaProvider(
         "http://localhost:11434", "coder:3b", timeout=0.25,
         context_tokens=256, output_tokens=16, max_input_bytes=8000,
@@ -242,8 +242,8 @@ def test_loop_guard_allows_progress_after_blocking_repeated_tool():
 
 
 def test_noop_write_does_not_count_as_a_workspace_change(tmp_path):
-    from workforce.config import WorkforceConfig
-    from workforce.tools import WorkspaceTools
+    from workforce.core.config import WorkforceConfig
+    from workforce.execution.tools import WorkspaceTools
 
     root = tmp_path / "repo"
     root.mkdir()

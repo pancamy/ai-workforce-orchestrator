@@ -8,13 +8,17 @@ from pathlib import Path
 
 import pytest
 
-from workforce.agent import EmployeeAgent
-from workforce.config import WorkforceConfig
-from workforce.direct_executor import DirectCheckoutBranches, DirectGitWorktrees, DirectHostExecutor
-from workforce.employees import EMPLOYEES
-from workforce.graph import WorkforceGraph
-from workforce.schemas import Task
-from workforce.tools import WorkspaceTools
+from workforce.core.config import WorkforceConfig
+from workforce.core.employees import EMPLOYEES
+from workforce.core.schemas import Task
+from workforce.execution.direct_executor import (
+    DirectCheckoutBranches,
+    DirectGitWorktrees,
+    DirectHostExecutor,
+)
+from workforce.execution.tools import WorkspaceTools
+from workforce.orchestration.agent import EmployeeAgent
+from workforce.orchestration.graph import WorkforceGraph
 
 
 def git(repository: Path, *arguments: str) -> str:
@@ -144,7 +148,7 @@ def test_direct_checkout_mode_creates_branch_in_configured_repo_and_preserves_us
     "Fix model activation and stay on the current branch",
 ])
 def test_direct_checkout_stays_on_current_branch_unless_task_explicitly_requests_branch(objective):
-    from workforce.graph import WorkforceGraph
+    from workforce.orchestration.graph import WorkforceGraph
 
     assert WorkforceGraph._objective_requests_new_branch(objective) is False
 
@@ -155,7 +159,7 @@ def test_direct_checkout_stays_on_current_branch_unless_task_explicitly_requests
     "Jalankan git checkout -b untuk tugas ini",
 ])
 def test_direct_checkout_branch_requires_explicit_request(objective):
-    from workforce.graph import WorkforceGraph
+    from workforce.orchestration.graph import WorkforceGraph
 
     assert WorkforceGraph._objective_requests_new_branch(objective) is True
 

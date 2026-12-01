@@ -3,10 +3,10 @@ import subprocess
 
 import pytest
 
-import workforce.tools as tools_module
-from workforce.config import WorkforceConfig
-from workforce.sandbox_workspace import SandboxResult, SandboxWorkspace
-from workforce.tools import WorkspaceTools
+import workforce.execution.tools as tools_module
+from workforce.core.config import WorkforceConfig
+from workforce.execution.sandbox_workspace import SandboxResult, SandboxWorkspace
+from workforce.execution.tools import WorkspaceTools
 
 
 def test_path_escape_and_default_write_denial(tmp_path):
@@ -192,7 +192,7 @@ def test_missing_basename_read_suggests_exact_nested_paths_without_contents(tmp_
 def test_sandbox_workspace_atomic_exchange_refreshes_safe_root_identity(tmp_path):
     import os
 
-    from workforce.sandbox_workspace import SandboxResult
+    from workforce.execution.sandbox_workspace import SandboxResult
 
     parent = tmp_path / "private"
     parent.mkdir(mode=0o700)
@@ -415,7 +415,7 @@ def test_git_and_test_tools_use_sandbox_operations_only(tmp_path, monkeypatch):
         return SandboxResult(operation, outputs.get(operation, b""), b"", 0, False, False,
                              False, "mock-container")
 
-    monkeypatch.setattr("workforce.sandbox_workspace.run_operation", fake_run_operation)
+    monkeypatch.setattr("workforce.execution.sandbox_workspace.run_operation", fake_run_operation)
     monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: pytest.fail("host subprocess used"))
     tools = WorkspaceTools(root, config, sandbox=sandbox)
 
@@ -446,7 +446,7 @@ def test_git_commit_refuses_non_workforce_branch(tmp_path, monkeypatch):
         calls.append(operation)
         return SandboxResult(operation, b"main\n", b"", 0, False, False, False, "mock-container")
 
-    monkeypatch.setattr("workforce.sandbox_workspace.run_operation", fake_run_operation)
+    monkeypatch.setattr("workforce.execution.sandbox_workspace.run_operation", fake_run_operation)
     tools = WorkspaceTools(root, config, sandbox=sandbox)
     result = tools.dispatch("git_commit", {"message": "must not commit"})
     assert not result.ok

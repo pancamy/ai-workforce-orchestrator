@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from workforce.sandbox_workspace import run_operation
+from workforce.execution.sandbox_workspace import run_operation
 
 IMAGE = "sha256:92c4a7bbb665593044388a6846bc849f20a27caae1f5329489c2e9a3adc795d6"
 

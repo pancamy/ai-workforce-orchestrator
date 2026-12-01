@@ -3,8 +3,8 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
-from workforce.investigation import RepositoryInvestigator
-from workforce.schemas import Task, ToolResult
+from workforce.core.schemas import Task, ToolResult
+from workforce.repository.investigation import RepositoryInvestigator
 
 FILES = {
     "README.md": "A local finance research CLI for historical market data and simulated backtesting.",
@@ -73,6 +73,13 @@ class InvestigationModel:
             "strategi validasi, evaluasi, atau batasan risiko. Baca modul database dan backtesting sebelum "
             "mengubah pipeline atau mengandalkan hasil prediksi."
         )
+
+
+def test_planner_recognizes_lowercase_documentation_index():
+    model = InvestigationModel(planned_files=["unknown.py"])
+    investigator = RepositoryInvestigator(model, FakeTools())
+    selected, _, _ = investigator._plan("Inspect the project", "", ["docs/readme.md"], [])
+    assert "docs/readme.md" in selected
 
 
 def test_investigator_collects_multiple_layers_and_returns_cited_analysis():
