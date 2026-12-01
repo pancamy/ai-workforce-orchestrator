@@ -370,15 +370,12 @@ def test_analysis_only_run_stays_on_active_branch_and_never_writes_or_runs_qa(tm
             self.calls += 1
             self.prompts.append((system, prompt))
             if self.calls == 1:
-                return json.dumps({"tasks": [{
-                    "title": "Attempt an edit", "description": "Write to model.py",
-                    "role": "python_developer", "depends_on": [],
-                }]})
-            if self.calls == 2:
                 return json.dumps({"tool": "list_files", "arguments": {"path": "."}})
+            if self.calls == 2:
+                return json.dumps({"tool": "read_file", "arguments": {"path": "model.py"}})
             if self.calls == 3:
                 return json.dumps({"tool": "done", "arguments": {},
-                                   "summary": "Inspected the repository; no changes made."})
+                                   "summary": "model.py defines ACTIVE as False; no changes made."})
             return json.dumps({"approved": True, "findings": "Read-only analysis evidence is adequate."})
 
     model = ReadOnlyModel()

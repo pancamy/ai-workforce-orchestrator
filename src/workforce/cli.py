@@ -18,7 +18,13 @@ from workforce import __version__, isolation
 from workforce.checkpoints import CheckpointError, RepositoryCheckpoints
 from workforce.config import WorkforceConfig
 from workforce.connector import ProjectConnector
+from workforce.conversation import (
+    ConversationalIntelligence,
+    IntentCategory,
+    format_conversation_context,
+)
 from workforce.database import Database, RunAlreadyActive
+from workforce.direct_executor import DirectCheckoutBranches
 from workforce.director import Director
 from workforce.employees import EMPLOYEES
 from workforce.graph import WorkforceGraph
@@ -70,6 +76,106 @@ def require_project(config: WorkforceConfig) -> Path:
     if not path.is_dir() or not (path / ".git").exists():
         raise typer.BadParameter("Configured project_path must be a Git repository")
     return path
+
+
+def _conversation_project_root(config: WorkforceConfig) -> str | None:
+    """Use a canonical configured path as the strict boundary between project memories."""
+    if config.project_path is None:
+        return None
+    try:
+        return str(config.project_path.expanduser().resolve())
+    except (OSError, RuntimeError):
+        return str(config.project_path.expanduser().absolute())
+
+
+def _conversation_context(db: Database, thread: dict | None) -> str:
+    if thread is None:
+        return ""
+    turns = db.conversation_turns(thread["id"], limit=16)
+    return format_conversation_context(str(thread.get("summary", "")), turns)
+
+
+def _run_test_only_request(
+    objective: str,
+    config: WorkforceConfig,
+    db: Database,
+    project: Path,
+    thread: dict | None,
+    conversation_context: str,
+    intelligence: ConversationalIntelligence,
+    test_target: str | None,
+) -> None:
+    """Run only the fixed pytest operation; never plan or invoke a coding agent."""
+    if not config.allow_tests:
+        console.print("[red]Test execution is disabled; explicitly enable allow_tests first.[/red]")
+        raise typer.Exit(1)
+    conversation_thread = thread or db.create_conversation(str(project.resolve()))
+    try:
+        run_state, owner_token = db.acquire_run(objective)
+    except RunAlreadyActive as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1) from exc
+    terminal_status = WorkflowStatus.FAILED
+    report_text: str | None = None
+    error: str | None = None
+    user_saved = False
+    assistant_saved = False
+    response_text: str | None = None
+    try:
+        db.add_conversation_turn(conversation_thread["id"], "user", objective,
+                                 intent=IntentCategory.TESTING.value, run_id=run_state.id)
+        user_saved = True
+        console.print(f"Run ID: {run_state.id}")
+        console.print("TEST-ONLY HOST EXECUTION: pytest will execute repository code with your user privileges. "
+                      "Workforce will not plan or modify source files.", markup=False)
+        checkout = DirectCheckoutBranches(project, create_branch=False)
+        checkout.preflight()
+        execution = checkout.executor
+        if execution is None:
+            raise RuntimeError("The direct-checkout pytest executor could not be initialized")
+        result = execution.run(project, "pytest", target=test_target or ".")
+        output = (result.stdout + (b"\n" + result.stderr if result.stderr else b"")).decode(
+            "utf-8", "replace").strip()
+        passed = result.exit_code == 0 and not result.timed_out
+        status_text = "PASSED" if passed else "FAILED"
+        detail = output[-12_000:] or "pytest returned no output"
+        report_text = (f"Test-only execution: {status_text}\n"
+                       f"Target: {test_target or '.'}\n"
+                       f"Exit code: {result.exit_code}\n"
+                       f"Timed out: {'yes' if result.timed_out else 'no'}\n\n{detail}")
+        terminal_status = WorkflowStatus.COMPLETED if passed else WorkflowStatus.FAILED
+        error = None if passed else "pytest reported failures or timed out"
+        response_text = intelligence.respond(objective, conversation_context, evidence=report_text)
+        db.add_conversation_turn(conversation_thread["id"], "assistant", response_text,
+                                 intent=IntentCategory.TESTING.value, run_id=run_state.id)
+        assistant_saved = True
+        intelligence.maybe_summarize(db, conversation_thread["id"])
+        console.print(f"\nWorkflow state: {terminal_status}", markup=False)
+        console.print(f"Conversation ID: {conversation_thread['id']}", markup=False)
+        console.print(Panel(response_text, title="Response"))
+        if not passed:
+            raise typer.Exit(1)
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        terminal_status = WorkflowStatus.FAILED
+        error = f"{type(exc).__name__}: {exc}"
+        report_text = report_text or f"Test-only execution failed: {error}"
+        console.print(f"[red]Test execution failed: {type(exc).__name__}: {exc}[/red]")
+        raise typer.Exit(1) from exc
+    finally:
+        if user_saved and not assistant_saved:
+            response_text = response_text or intelligence.respond(
+                objective, conversation_context,
+                evidence=report_text or ("Test execution did not produce results. " + (error or "")),
+            )
+            try:
+                db.add_conversation_turn(conversation_thread["id"], "assistant", response_text,
+                                         intent=IntentCategory.TESTING.value, run_id=run_state.id)
+                intelligence.maybe_summarize(db, conversation_thread["id"])
+            except Exception as exc:  # noqa: BLE001 - preserve run finalization on memory errors
+                console.print(f"[yellow]Conversation history could not be updated: {type(exc).__name__}[/yellow]")
+        db.finalize_run(run_state.id, owner_token, terminal_status, report=report_text, error=error)
 
 
 @app.command()
@@ -384,6 +490,16 @@ def run(
         "--resume-checkpoint",
         help="Continue conversation context from a repository checkpoint UUID (direct-checkout mode only).",
     ),
+    conversation_id: str | None = typer.Option(
+        None,
+        "--conversation-id",
+        help="Continue a specific persisted conversation thread in the configured project.",
+    ),
+    new_conversation: bool = typer.Option(
+        False,
+        "--new-conversation",
+        help="Start a separate persisted thread instead of continuing the latest one.",
+    ),
 ) -> None:
     config, db, model = services()
     selected_modes = sum((direct_worktree, direct_checkout, publish_branch, sandbox_mode))
@@ -399,8 +515,53 @@ def run(
     if resume_checkpoint is not None and not direct_checkout:
         console.print("[red]--resume-checkpoint requires --direct-checkout.[/red]")
         raise typer.Exit(2)
+    if sandbox_mode:
+        try:
+            isolation.require_isolated_execution(config.sandbox_image)
+        except PermissionError as exc:
+            console.print(f"[red]Cannot run: {exc}[/red]")
+            raise typer.Exit(1) from exc
+    if conversation_id and new_conversation:
+        raise typer.BadParameter("Choose either --conversation-id or --new-conversation")
+    project_scope = _conversation_project_root(config)
+    thread = (db.get_conversation(conversation_id, project_scope) if conversation_id
+              else None if new_conversation else db.latest_conversation(project_scope))
+    if conversation_id and thread is None:
+        raise typer.BadParameter("Conversation ID was not found in the configured project scope")
+    conversation_context = _conversation_context(db, thread)
+    ready, detail = model.available()
+    if not ready:
+        console.print(f"[red]Cannot run: {detail}[/red]")
+        raise typer.Exit(1)
+    run_model = model.for_run(config)
+    intelligence = ConversationalIntelligence(run_model)
+    classification = intelligence.classify(objective, conversation_context)
+    intent = classification.category
+    if intelligence.is_conversational(intent):
+        if thread is None:
+            thread = db.create_conversation(project_scope)
+        db.add_conversation_turn(thread["id"], "user", objective, intent=intent.value)
+        response_text = intelligence.respond(objective, conversation_context)
+        db.add_conversation_turn(thread["id"], "assistant", response_text, intent=intent.value)
+        intelligence.maybe_summarize(db, thread["id"])
+        console.print(f"Conversation ID: {thread['id']}", markup=False)
+        console.print(Panel(response_text, title="Response"))
+        return
+
+    if intent is IntentCategory.TESTING:
+        if not direct_checkout:
+            raise typer.BadParameter(
+                "Test-only requests currently require the configured active checkout; "
+                "use the default mode or --direct-checkout"
+            )
+        project = require_project(config)
+        _run_test_only_request(objective, config, db, project, thread, conversation_context,
+                               intelligence, direct_test_target)
+        return
+
+    read_only_request = (intelligence.is_investigative(intent)
+                         or Director.is_read_only_objective(objective))
     if direct_mode:
-        read_only_request = Director.is_read_only_objective(objective)
         missing_permissions = [name for name, enabled in (
             ("allow_write", config.allow_write), ("allow_git", config.allow_git),
             ("allow_tests", config.allow_tests),
@@ -419,13 +580,6 @@ def run(
              "No Docker isolation; use only a repository you trust."),
             markup=False,
         )
-    else:
-        if sandbox_mode:
-            try:
-                isolation.require_isolated_execution(config.sandbox_image)
-            except PermissionError as exc:
-                console.print(f"[red]Cannot run: {exc}[/red]")
-                raise typer.Exit(1) from exc
     project = require_project(config)
     checkpoint_record = None
     if resume_checkpoint is not None:
@@ -447,10 +601,6 @@ def run(
                 )
         except (CheckpointError, OSError, ValueError) as exc:
             console.print(f"[yellow]Project context unavailable: {exc}[/yellow]", markup=False)
-    ready, detail = model.available()
-    if not ready:
-        console.print(f"[red]Cannot run: {detail}[/red]")
-        raise typer.Exit(1)
     if not config.allow_write:
         console.print("[yellow]Read-only by default. Configure allow_write=true to permit changes.[/yellow]")
     try:
@@ -461,14 +611,22 @@ def run(
     terminal_status = WorkflowStatus.FAILED
     report_text = None
     error = None
+    conversation_thread = thread
+    conversation_user_saved = False
+    conversation_assistant_saved = False
+    response_text = None
     try:
+        if conversation_thread is None:
+            conversation_thread = db.create_conversation(str(project.resolve()))
+        db.add_conversation_turn(conversation_thread["id"], "user", objective,
+                                 intent=intent.value, run_id=run_state.id)
+        conversation_user_saved = True
         console.print(f"Run ID: {run_state.id}")
         console.print(f"Objective: {objective}", markup=False)
         try:
             connector = ProjectConnector(config, config.state_dir / "worktrees")
         except ValueError as exc:
             raise typer.BadParameter(str(exc)) from exc
-        run_model = model.for_run(config)
         graph = WorkforceGraph(Director(run_model), run_model, connector, db,
                                config.state_dir / "worktrees", config.max_agent_steps, config.max_revisions,
                                _render_progress)
@@ -479,6 +637,8 @@ def run(
         graph.direct_test_target = direct_test_target
         graph.project_learning_enabled = config.project_learning_enabled
         graph.max_consultations_per_task = config.max_consultations_per_task
+        graph.requested_read_only_mode = read_only_request
+        graph.conversation_context = conversation_context
         if checkpoint_record is not None:
             if resume_checkpoint is not None:
                 graph.resume_checkpoint = checkpoint_record
@@ -506,7 +666,16 @@ def run(
                            else WorkflowStatus.COMPLETED if valid_results
                            else WorkflowStatus.FAILED)
         console.print(f"\nWorkflow state: {terminal_status}", markup=False)
-        console.print(Panel(report_text, title="Run report"))
+        response_text = intelligence.respond(
+            objective, conversation_context, evidence=report_text,
+            evidence_only=intelligence.is_investigative(intent),
+        )
+        db.add_conversation_turn(conversation_thread["id"], "assistant", response_text,
+                     intent=intent.value, run_id=run_state.id)
+        conversation_assistant_saved = True
+        intelligence.maybe_summarize(db, conversation_thread["id"])
+        console.print(f"Conversation ID: {conversation_thread['id']}", markup=False)
+        console.print(Panel(response_text, title="Response"))
         if terminal_status == WorkflowStatus.COMPLETED and db.cancellation_requested(run_state.id):
             console.print("Cancellation was requested but not acknowledged by the workflow.")
         if terminal_status == WorkflowStatus.FAILED:
@@ -525,6 +694,24 @@ def run(
         error = f"{type(exc).__name__}: {exc}"
         raise
     finally:
+        if conversation_user_saved and not conversation_assistant_saved and conversation_thread is not None:
+            if response_text is None:
+                if report_text:
+                    response_text = intelligence.respond(
+                        objective, conversation_context, evidence=report_text,
+                        evidence_only=intelligence.is_investigative(intent),
+                    )
+                elif terminal_status == WorkflowStatus.CANCELLED:
+                    response_text = "Run dibatalkan sebelum menghasilkan temuan; tidak ada hasil yang diverifikasi."
+                else:
+                    response_text = ("Run tidak selesai. " + (error or "Tidak ada hasil terverifikasi."))[:8_000]
+            try:
+                db.add_conversation_turn(conversation_thread["id"], "assistant", response_text,
+                                         intent=intent.value, run_id=run_state.id)
+                intelligence.maybe_summarize(db, conversation_thread["id"])
+            except Exception as conversation_error:  # noqa: BLE001 - chat persistence cannot mask run finalization
+                console.print(f"[yellow]Conversation history could not be updated: "
+                              f"{type(conversation_error).__name__}[/yellow]")
         db.finalize_run(run_state.id, owner_token, terminal_status, report=report_text, error=error)
 
 
@@ -585,6 +772,53 @@ def report() -> None:
     for event in reversed(events):
         table.add_row(event["created_at"], (event["task_id"] or "-")[:8], event["kind"], event["details"][:160])
     console.print(table)
+
+
+@app.command("conversations")
+def conversations(limit: int = typer.Option(20, min=1, max=100, help="Maximum threads to show.")) -> None:
+    """List persisted conversation threads for the currently configured project."""
+    config, db, _ = services()
+    entries = db.list_conversations(_conversation_project_root(config), limit)
+    if not entries:
+        console.print("No conversations found for this project scope.")
+        return
+    table = Table(title="Persisted conversations")
+    table.add_column("ID", style="cyan")
+    table.add_column("Updated")
+    table.add_column("Context summary")
+    for entry in entries:
+        summary = " ".join(str(entry.get("summary", "")).split())
+        table.add_row(str(entry["id"]), str(entry["updated_at"]), summary[:120] or "(not summarized)")
+    console.print(table)
+
+
+@app.command("forget-conversations")
+def forget_conversations(
+    conversation_id: str | None = typer.Option(None, "--conversation-id", help="Exact thread UUID to erase."),
+    all_conversations: bool = typer.Option(False, "--all", help="Erase all threads in this project scope."),
+) -> None:
+    """Erase conversation history only in the currently configured project scope."""
+    if bool(conversation_id) == all_conversations:
+        raise typer.BadParameter("Specify exactly one of --conversation-id or --all")
+    config, db, _ = services()
+    project_scope = _conversation_project_root(config)
+    if conversation_id:
+        if not db.get_conversation(conversation_id, project_scope):
+            raise typer.BadParameter("Conversation ID was not found in the configured project scope")
+        if not typer.confirm(f"Permanently erase conversation {conversation_id}?"):
+            console.print("No conversation history was erased.")
+            return
+        erased = int(db.delete_conversation(conversation_id, project_scope))
+    else:
+        count = len(db.list_conversations(project_scope, limit=100))
+        if not count:
+            console.print("No conversations found for this project scope.")
+            return
+        if not typer.confirm(f"Permanently erase {count} conversation(s) in this project scope?"):
+            console.print("No conversation history was erased.")
+            return
+        erased = db.clear_conversations(project_scope)
+    console.print(f"Erased {erased} conversation(s) from the configured project scope.")
 
 
 @app.command("checkpoints")

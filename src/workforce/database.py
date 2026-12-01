@@ -149,6 +149,27 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS repository_checkpoints_project_idx
                     ON repository_checkpoints(project_root, created_at DESC);
+                CREATE TABLE IF NOT EXISTS conversations (
+                    id TEXT PRIMARY KEY,
+                    project_root TEXT,
+                    summary TEXT NOT NULL DEFAULT '',
+                    summary_through_turn_id INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS conversations_project_updated_idx
+                    ON conversations(project_root, updated_at DESC);
+                CREATE TABLE IF NOT EXISTS conversation_turns (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                    role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
+                    content TEXT NOT NULL,
+                    intent TEXT,
+                    run_id TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS conversation_turns_thread_idx
+                    ON conversation_turns(conversation_id, id);
                 CREATE TABLE IF NOT EXISTS model_training_examples (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     project_root TEXT NOT NULL,
@@ -518,6 +539,102 @@ class Database:
         with self.connect() as db:
             cursor = db.execute("DELETE FROM repository_checkpoints WHERE project_root=?", (project_root,))
             return cursor.rowcount
+
+    @staticmethod
+    def _conversation_scope_clause() -> str:
+        return ("((project_root=CAST(? AS TEXT)) OR "
+            "(project_root IS NULL AND CAST(? AS TEXT) IS NULL))")
+
+    def create_conversation(self, project_root: str | None) -> dict:
+        """Create an isolated conversation thread, optionally scoped to one repository."""
+        conversation_id = str(uuid4())
+        timestamp = utc_now().isoformat()
+        with self.connect() as db:
+            db.execute("""INSERT INTO conversations
+                (id, project_root, summary, summary_through_turn_id, created_at, updated_at)
+                VALUES(?,?, '', 0, ?, ?)""",
+                (conversation_id, project_root, timestamp, timestamp))
+        return self.get_conversation(conversation_id, project_root)
+
+    def get_conversation(self, conversation_id: str, project_root: str | None = None) -> dict | None:
+        """Read a thread only when its project scope matches exactly."""
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM conversations WHERE id=? AND "
+                             + self._conversation_scope_clause(),
+                             (conversation_id, project_root, project_root)).fetchone()
+        return dict(row) if row else None
+
+    def _conversation_record(self, conversation_id: str) -> dict | None:
+        """Internal ID-only lookup for maintenance routines; never use for user routing."""
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM conversations WHERE id=?", (conversation_id,)).fetchone()
+        return dict(row) if row else None
+
+    def latest_conversation(self, project_root: str | None = None) -> dict | None:
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM conversations WHERE " + self._conversation_scope_clause()
+                             + " ORDER BY updated_at DESC, id DESC LIMIT 1",
+                             (project_root, project_root)).fetchone()
+        return dict(row) if row else None
+
+    def list_conversations(self, project_root: str | None = None, limit: int = 20) -> list[dict]:
+        bounded = max(1, min(int(limit), 100))
+        with self.connect() as db:
+            rows = db.execute("""SELECT id, project_root, summary, created_at, updated_at
+                FROM conversations WHERE """ + self._conversation_scope_clause()
+                + " ORDER BY updated_at DESC, id DESC LIMIT ?",
+                (project_root, project_root, bounded)).fetchall()
+        return [dict(row) for row in rows]
+
+    def add_conversation_turn(self, conversation_id: str, role: str, content: str, *,
+                              intent: str | None = None, run_id: str | None = None) -> int:
+        """Append one bounded original turn; summaries never replace source turns."""
+        if role not in {"user", "assistant"}:
+            raise ValueError("Conversation turn role must be user or assistant")
+        if not content.strip() or len(content.encode("utf-8")) > 32_000:
+            raise ValueError("Conversation turn must be non-empty and at most 32 KiB")
+        timestamp = utc_now().isoformat()
+        with closing(self.connect()) as db, db:
+            cursor = db.execute("""INSERT INTO conversation_turns
+                (conversation_id, role, content, intent, run_id, created_at)
+                VALUES(?,?,?,?,?,?) RETURNING id""",
+                (conversation_id, role, content, intent, run_id, timestamp))
+            turn_id = int(cursor.fetchone()["id"])
+            db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (timestamp, conversation_id))
+        return turn_id
+
+    def conversation_turns(self, conversation_id: str, *, after_id: int = 0,
+                           limit: int = 20) -> list[dict]:
+        bounded = max(1, min(int(limit), 100))
+        with self.connect() as db:
+            rows = db.execute("""SELECT id, conversation_id, role, content, intent, run_id, created_at
+                FROM conversation_turns WHERE conversation_id=? AND id>?
+                ORDER BY id DESC LIMIT ?""", (conversation_id, after_id, bounded)).fetchall()
+        return [dict(row) for row in reversed(rows)]
+
+    def update_conversation_summary(self, conversation_id: str, summary: str, *,
+                                    through_turn_id: int) -> None:
+        if not summary.strip() or len(summary.encode("utf-8")) > 16_000 or through_turn_id < 1:
+            raise ValueError("Conversation summary must be non-empty, bounded, and reference a turn")
+        with self.connect() as db:
+            db.execute("""UPDATE conversations SET summary=?, summary_through_turn_id=?, updated_at=?
+                WHERE id=? AND summary_through_turn_id<?""",
+                (summary, through_turn_id, utc_now().isoformat(), conversation_id, through_turn_id))
+
+    def clear_conversations(self, project_root: str | None = None) -> int:
+        """Remove threads for exactly one project scope (including general, when None)."""
+        with self.connect() as db:
+            cursor = db.execute("DELETE FROM conversations WHERE " + self._conversation_scope_clause(),
+                                (project_root, project_root))
+        return cursor.rowcount
+
+    def delete_conversation(self, conversation_id: str, project_root: str | None = None) -> bool:
+        """Delete one thread only if it belongs to the supplied project scope."""
+        with self.connect() as db:
+            cursor = db.execute("DELETE FROM conversations WHERE id=? AND "
+                                + self._conversation_scope_clause(),
+                                (conversation_id, project_root, project_root))
+        return cursor.rowcount == 1
 
     def save_model_training_example(self, *, project_root: str, task_id: str, run_id: str | None,
                                     prompt: str, completion: str, review_approved: bool,

@@ -485,6 +485,136 @@ def test_analysis_only_default_run_needs_no_write_git_or_test_permissions(setup_
     assert observed[-1].direct_worktree is False
 
 
+def test_conversational_question_returns_without_creating_workflow_or_task(setup_cli, monkeypatch):
+    runner, config, path = setup_cli
+
+    class Model(ReadyModel):
+        def complete(self, system, prompt):
+            if "Classify the user's latest intent" in system:
+                return '{"category":"QUESTION_ANSWERING","confidence":0.99}'
+            return '{"response":"Kesimpulannya, parser belum memvalidasi masukan."}'
+
+    monkeypatch.setattr(cli, "services", lambda: (config, Database(path), Model()))
+
+    class ForbiddenGraph:
+        def __init__(self, *args):
+            pytest.fail("Conversational request must not activate workflow graph")
+
+    monkeypatch.setattr(cli, "WorkforceGraph", ForbiddenGraph)
+    result = runner.invoke(cli.app, ["run", "Apa kesimpulannya?"])
+
+    assert result.exit_code == 0, result.output
+    assert "Kesimpulannya" in result.output
+    db = Database(path)
+    assert db.latest_run() is None
+    assert not db.list_tasks()
+    thread = db.latest_conversation(str(config.project_path.resolve()))
+    assert [turn["role"] for turn in db.conversation_turns(thread["id"])] == ["user", "assistant"]
+
+
+def test_followup_reuses_persisted_thread_after_cli_service_reopen(setup_cli, monkeypatch):
+    runner, config, path = setup_cli
+    prompts = []
+
+    class Model(ReadyModel):
+        def complete(self, system, prompt):
+            prompts.append((system, prompt))
+            if "Classify the user's latest intent" in system:
+                return '{"category":"FOLLOW_UP","confidence":0.99}'
+            return '{"response":"Temuan sebelumnya: parser tidak memvalidasi masukan."}'
+
+    monkeypatch.setattr(cli, "services", lambda: (config, Database(path), Model()))
+
+    class ForbiddenGraph:
+        def __init__(self, *args):
+            pytest.fail("A contextual follow-up must not activate workflow graph")
+
+    monkeypatch.setattr(cli, "WorkforceGraph", ForbiddenGraph)
+    first = runner.invoke(cli.app, ["run", "Jelaskan temuan analisis sebelumnya.", "--new-conversation"])
+    assert first.exit_code == 0, first.output
+    thread_id = Database(path).latest_conversation(str(config.project_path.resolve()))["id"]
+
+    second = runner.invoke(cli.app, ["run", "Jadi apa kesimpulannya?"])
+
+    assert second.exit_code == 0, second.output
+    assert thread_id in second.output
+    assert "Jelaskan temuan analisis sebelumnya." in prompts[-2][1]
+    assert "Temuan sebelumnya: parser tidak memvalidasi masukan." in prompts[-1][1]
+    turns = Database(path).conversation_turns(thread_id, limit=10)
+    assert len(turns) == 4
+    assert turns[-2]["content"] == "Jadi apa kesimpulannya?"
+
+
+def test_conversation_id_cannot_be_used_from_a_different_project_scope(setup_cli):
+    runner, _, path = setup_cli
+    db = Database(path)
+    other_thread = db.create_conversation("/some/other/project")
+
+    result = runner.invoke(cli.app, ["run", "Lanjutkan diskusi", "--conversation-id", other_thread["id"]])
+
+    assert result.exit_code == 2
+    assert "not found in the configured project scope" in result.output
+    assert db.latest_run() is None
+
+
+def test_testing_intent_runs_only_pytest_and_persists_evidence(setup_cli, monkeypatch):
+    runner, config, path = setup_cli
+    operations = []
+
+    class Model(ReadyModel):
+        def complete(self, system, prompt):
+            if "Classify the user's latest intent" in system:
+                return '{"category":"TESTING","confidence":0.99}'
+            return '{"response":"Test suite selesai: 2 pengujian lulus."}'
+
+    class Executor:
+        def run(self, workspace, operation, **arguments):
+            operations.append((workspace, operation, arguments))
+            from types import SimpleNamespace
+            return SimpleNamespace(stdout=b"2 passed", stderr=b"", exit_code=0, timed_out=False)
+
+    class Checkout:
+        def __init__(self, repository, **kwargs):
+            self.executor = Executor()
+
+        def preflight(self):
+            return None
+
+    monkeypatch.setattr(cli, "services", lambda: (config, Database(path), Model()))
+    monkeypatch.setattr(cli, "DirectCheckoutBranches", Checkout)
+
+    class ForbiddenGraph:
+        def __init__(self, *args):
+            pytest.fail("Test-only request must not invoke a coding workflow")
+
+    monkeypatch.setattr(cli, "WorkforceGraph", ForbiddenGraph)
+    result = runner.invoke(cli.app, ["run", "Jalankan seluruh testing."])
+
+    assert result.exit_code == 0, result.output
+    assert "2 pengujian lulus" in result.output
+    assert operations == [(config.project_path, "pytest", {"target": "."})]
+    db = Database(path)
+    assert db.latest_run().status == WorkflowStatus.COMPLETED
+    assert "2 passed" in db.latest_run().report
+    assert not db.list_tasks()
+
+
+def test_testing_intent_respects_allow_tests_without_acquiring_run(setup_cli, monkeypatch):
+    runner, config, path = setup_cli
+    config.allow_tests = False
+
+    class Model(ReadyModel):
+        def complete(self, system, prompt):
+            return '{"category":"TESTING","confidence":0.99}'
+
+    monkeypatch.setattr(cli, "services", lambda: (config, Database(path), Model()))
+    result = runner.invoke(cli.app, ["run", "Jalankan seluruh testing."])
+
+    assert result.exit_code == 1
+    assert "allow_tests" in result.output
+    assert Database(path).latest_run() is None
+
+
 def test_repository_checkpoint_list_and_resume_context(setup_cli, monkeypatch):
     runner, config, db_path = setup_cli
     database = Database(db_path)

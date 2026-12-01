@@ -12,8 +12,10 @@ class ScriptedModel:
     def __init__(self, responses):
         self.responses = iter(responses)
         self.prompts = []
+        self.system_prompts = []
 
     def complete(self, system, prompt):
+        self.system_prompts.append(system)
         self.prompts.append(prompt)
         return json.dumps(next(self.responses))
 
@@ -106,3 +108,102 @@ def test_specialist_consultation_agent_cannot_write_files(tmp_path):
     assert result.actions[0]["ok"] is False
     assert "not permitted" in result.actions[0]["output"].lower()
     assert not (root / "missing.py").exists()
+
+
+def test_read_only_architecture_investigation_needs_source_evidence(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "README.md").write_text("A local Python CLI architecture overview.", encoding="utf-8")
+    task = Task(title="Study architecture", description="READ-ONLY ANALYSIS: inspect repository architecture")
+    model = ScriptedModel([
+        {"tool": "list_files", "arguments": {"path": "."}, "summary": ""},
+        {"tool": "done", "arguments": {}, "summary": "The architecture was inspected."},
+        {"tool": "done", "arguments": {}, "summary": "The architecture was inspected."},
+        {"tool": "done", "arguments": {}, "summary": "The architecture was inspected."},
+    ])
+    agent = EmployeeAgent(
+        EMPLOYEES["software_architect"], model,
+        WorkspaceTools(root, WorkforceConfig()), 5,
+        tool_allowlist=("read_file", "list_files", "search_code"),
+    )
+
+    result = agent.execute(task)
+
+    assert result.status == "incomplete"
+    assert "no source files were read or searched" in result.summary
+    assert "a directory listing is reconnaissance only" in model.prompts[1]
+    assert "MANDATORY INVESTIGATION RECOVERY" in model.system_prompts[2]
+    assert "MANDATORY INVESTIGATION RECOVERY" in model.system_prompts[3]
+
+
+def test_read_only_architecture_investigation_completes_after_reading_source(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "README.md").write_text("A local Python CLI architecture overview.", encoding="utf-8")
+    task = Task(title="Study architecture", description="READ-ONLY ANALYSIS: inspect repository architecture")
+    model = ScriptedModel([
+        {"tool": "read_file", "arguments": {"path": "README.md"}, "summary": ""},
+        {"tool": "done", "arguments": {}, "summary": "README.md describes a local Python CLI."},
+    ])
+    agent = EmployeeAgent(
+        EMPLOYEES["software_architect"], model,
+        WorkspaceTools(root, WorkforceConfig()), 3,
+        tool_allowlist=("read_file", "list_files", "search_code"),
+    )
+
+    result = agent.execute(task)
+
+    assert result.status == "completed"
+    assert any(action["tool"] == "read_file" and action["ok"] for action in result.actions)
+
+
+def test_architecture_agent_advances_after_repeating_root_listing(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "README.md").write_text(
+        "README documents a local Python CLI for historical market data.", encoding="utf-8",
+    )
+    (root / "main.py").write_text("def main(): pass\n", encoding="utf-8")
+    task = Task(title="Study architecture", description="READ-ONLY ANALYSIS: inspect repository architecture")
+    model = ScriptedModel([
+        {"tool": "list_files", "arguments": {"path": "."}, "summary": ""},
+        {"tool": "list_files", "arguments": {"path": "."}, "summary": ""},
+        {"tool": "done", "arguments": {},
+         "summary": "README.md documents a local Python CLI for historical market data."},
+    ])
+    agent = EmployeeAgent(
+        EMPLOYEES["software_architect"], model,
+        WorkspaceTools(root, WorkforceConfig()), 3,
+        tool_allowlist=("read_file", "list_files", "search_code"),
+    )
+
+    result = agent.execute(task)
+
+    assert result.status == "completed"
+    assert [action["tool"] for action in result.actions] == ["list_files", "read_file"]
+    assert result.actions[1]["arguments"] == {"path": "README.md"}
+
+
+def test_architecture_agent_descends_into_source_before_other_directories(tmp_path):
+    root = tmp_path / "repo"
+    (root / "src" / "package").mkdir(parents=True)
+    (root / "docs").mkdir()
+    task = Task(title="Study architecture", description="READ-ONLY ANALYSIS: inspect repository architecture")
+    model = ScriptedModel([
+        {"tool": "list_files", "arguments": {"path": "."}, "summary": ""},
+        {"tool": "list_files", "arguments": {"path": "."}, "summary": ""},
+        {"tool": "done", "arguments": {}, "summary": "Inspected the repository."},
+        {"tool": "done", "arguments": {}, "summary": "Inspected the repository."},
+        {"tool": "done", "arguments": {}, "summary": "Inspected the repository."},
+    ])
+    agent = EmployeeAgent(
+        EMPLOYEES["software_architect"], model,
+        WorkspaceTools(root, WorkforceConfig()), 6,
+        tool_allowlist=("read_file", "list_files", "search_code"),
+    )
+
+    result = agent.execute(task)
+
+    assert result.status == "incomplete"
+    assert [action["arguments"]["path"] for action in result.actions
+            if action["tool"] == "list_files"] == [".", "src"]

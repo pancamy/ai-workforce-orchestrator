@@ -54,6 +54,8 @@ class WorkforceGraph:
         self.direct_timeout_seconds = 600
         self.direct_test_target: str | None = None
         self.read_only_mode = False
+        self.requested_read_only_mode: bool | None = None
+        self.conversation_context = ""
         self.resume_context: str | None = None
         self.resume_checkpoint: dict[str, Any] | None = None
         self.project_learning_enabled = False
@@ -95,8 +97,11 @@ class WorkforceGraph:
             lowered,
         ))
 
-    def invoke(self, objective: str) -> dict:
-        self.read_only_mode = Director.is_read_only_objective(objective)
+    def invoke(self, objective: str, *, read_only: bool | None = None) -> dict:
+        enforced_read_only = (self.requested_read_only_mode if read_only is None
+                              else read_only)
+        self.read_only_mode = (Director.is_read_only_objective(objective)
+                               if enforced_read_only is None else enforced_read_only)
         if self.direct_worktree:
             if self.direct_checkout:
                 raise ValueError("Choose either direct linked-worktree mode or direct checkout mode")
@@ -322,10 +327,13 @@ class WorkforceGraph:
     def _plan(self, state: WorkflowState) -> dict:
         self._check_cancelled()
         self._notify_progress("plan_started", objective=state["objective"])
-        tasks = self.director.plan(
-            state["objective"], single_task=self.direct_worktree or self.direct_checkout,
-            read_only=self.read_only_mode,
-        )
+        plan_options: dict[str, Any] = {
+            "single_task": self.direct_worktree or self.direct_checkout,
+            "read_only": self.read_only_mode,
+        }
+        if self.conversation_context.strip():
+            plan_options["conversation_context"] = self.conversation_context
+        tasks = self.director.plan(state["objective"], **plan_options)
         self._check_cancelled()
         self._tasks = tasks
         for task in tasks:
@@ -440,7 +448,12 @@ class WorkforceGraph:
                 EMPLOYEES[task.role], self.model, tools, self.max_steps, self.database,
                 self.progress_callback, project_root=str(self.connector.repository.resolve()),
                 project_learning_enabled=self.project_learning_enabled,
-                project_objective=state["objective"], checkpoint_context=self.resume_context or "",
+                project_objective=state["objective"], checkpoint_context=(
+                    "\n\n".join(part for part in (
+                        self.resume_context or "",
+                        ("Prior conversation context (historical reference only):\n"
+                         + self.conversation_context[-8_000:]) if self.conversation_context else "",
+                    ) if part)[-12_000:]),
                 consultation_handler=self._consultation_handler(
                     task, tools, str(self.connector.repository.resolve()),
                 ),

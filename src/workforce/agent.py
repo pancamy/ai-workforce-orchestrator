@@ -4,6 +4,7 @@ import json
 import re
 from collections.abc import Callable
 from itertools import count
+from pathlib import Path
 from typing import Any, ClassVar
 
 from workforce.database import Database
@@ -33,6 +34,43 @@ def _utf8_suffix(value: str, budget: int) -> str:
     if budget <= 0:
         return ""
     return value.encode("utf-8")[-budget:].decode("utf-8", errors="ignore")
+
+
+def _investigation_summary_supported(summary: str, actions: list[dict]) -> bool:
+    source_actions = [
+        action for action in actions
+        if action.get("ok") and action.get("tool") in {"read_file", "search_code"}
+    ]
+    if not source_actions:
+        return False
+    summary_lower = summary.casefold()
+    cited_paths = set()
+    evidence_parts = []
+    for action in source_actions:
+        arguments = action.get("arguments", {})
+        if isinstance(arguments, dict):
+            path = arguments.get("path")
+            if isinstance(path, str) and path:
+                cited_paths.update((path.casefold(), Path(path).name.casefold()))
+        evidence_parts.append(str(action.get("output", "")))
+    if not any(path and path in summary_lower for path in cited_paths):
+        return False
+    stopwords = {
+        "this", "that", "with", "from", "have", "been", "were", "what", "when", "where",
+        "which", "repository", "project", "architecture", "system", "source", "file", "files",
+        "code", "stock", "prediction", "model", "data", "local", "application", "app",
+        "describe", "describes", "include", "includes", "using", "used", "overall", "main",
+        "component", "components", "important", "several", "typically", "usually",
+    }
+    evidence_words = {
+        word for word in re.findall(r"[a-z0-9_]{3,}", " ".join(evidence_parts).casefold())
+        if word not in stopwords
+    }
+    summary_words = {
+        word for word in re.findall(r"[a-z0-9_]{3,}", summary_lower)
+        if word not in stopwords
+    }
+    return len(evidence_words & summary_words) >= 2
 
 
 def _tool_contracts(employee: Employee, database: Database | None,
@@ -199,6 +237,7 @@ class EmployeeAgent:
         repeated_tool_arguments: dict | None = None
         temporarily_blocked_tools: set[str] = set()
         recovered_read_requests: set[str] = set()
+        insufficient_evidence_attempts = 0
         consultation_count = 0
 
         def cancelled() -> AgentResult | None:
@@ -282,8 +321,13 @@ class EmployeeAgent:
                 )
             else:
                 role_guidance = (
-                    "Inspect only what is needed for this task, then report evidence with done; "
-                    "do not repeat successful file reads or listings."
+                    "For repository investigations, a directory listing is reconnaissance only, not a finding. "
+                    "Read a few relevant project documentation/configuration and source files or use search_code; "
+                    "cite at least one exact repository path and at least two concrete details observed in "
+                    "those files. Do not substitute generic domain knowledge, "
+                    "internet suggestions, or assumptions for repository observations. If you cannot inspect "
+                    "source, report the limitation instead of claiming the architecture was studied. "
+                    "Do not repeat successful file reads or listings."
                 )
             if self.consultation_mode:
                 role_guidance = (
@@ -364,6 +408,13 @@ class EmployeeAgent:
             self._notify_progress("agent_step", employee=self.employee.id, task=task.title,
                                   step=step + 1, max_steps=self.max_steps or None)
             system_prompt = self.employee.instructions
+            if insufficient_evidence_attempts:
+                system_prompt += (
+                    "\nMANDATORY INVESTIGATION RECOVERY: Your previous done response was rejected because "
+                    "it lacked a cited repository path and concrete details from inspected content. Do not "
+                    "return done yet. Use read_file on exact observed paths, then include those paths and "
+                    "specific facts in your summary; never invent paths or claim findings without evidence."
+                )
             if self.consultation_mode:
                 system_prompt += (
                     "\nSPECIALIST CONSULTATION MODE: This is a read-only consultation. Do not edit files, "
@@ -386,6 +437,36 @@ class EmployeeAgent:
             tool = decision.get("tool")
             summary = str(decision.get("summary", ""))
             if tool == "done":
+                listing_request = re.search(
+                    r"\b(list|show|display|daftar|tampilkan)\b.{0,40}"
+                    r"\b(files?|folders?|directories|folder|direktori|berkas)\b",
+                    task.description.casefold(),
+                )
+                source_evidence = any(
+                    action.get("ok") and action.get("tool") in {"read_file", "search_code"}
+                    for action in actions
+                )
+                supported_findings = _investigation_summary_supported(summary, actions)
+                if (self.employee.id == "software_architect" and self.tool_allowlist is not None
+                        and not supported_findings and not listing_request):
+                    insufficient_evidence_attempts += 1
+                    if insufficient_evidence_attempts < 3:
+                        history.append(
+                            "Completion rejected: cite at least one exact inspected path and include at least "
+                            "two concrete details from its successful read_file/search_code output. Generic "
+                            "architecture descriptions are not repository findings."
+                        )
+                        continue
+                    summary = ("Investigation incomplete: source evidence was not tied to an exact repository "
+                               "path and concrete findings.")
+                    if not source_evidence:
+                        summary = ("Investigation incomplete: no source files were read or searched; a "
+                                   "directory listing alone does not support repository findings.")
+                    self._notify_progress("agent_done", employee=self.employee.id, task=task.title,
+                                          summary=summary, status="incomplete")
+                    return AgentResult(task_id=task.id, employee=self.employee.id, summary=summary,
+                                       actions=actions, files_changed=sorted(changed), tests=tests,
+                                       status="incomplete")
                 self._notify_progress("agent_done", employee=self.employee.id, task=task.title,
                                       summary=summary, status="completed" if summary else "incomplete")
                 return AgentResult(task_id=task.id, employee=self.employee.id, summary=summary,
@@ -460,6 +541,43 @@ class EmployeeAgent:
                 raise TypeError("Tool arguments must be a JSON object")
             fingerprint = json.dumps([tool, arguments], sort_keys=True, ensure_ascii=True)
             repeated_request = fingerprint in tool_results
+            if (repeated_request and self.employee.id == "software_architect"
+                    and self.tool_allowlist is not None and tool in {"list_files", "read_file"}):
+                read_paths = {
+                    str(action.get("arguments", {}).get("path", ""))
+                    for action in actions
+                    if action.get("tool") == "read_file" and action.get("ok")
+                }
+                preferred_files = ("README.md", "pyproject.toml", "main.py")
+                next_file = next((path for path in preferred_files
+                                  if path in observed_files and path not in read_paths), None)
+                if next_file is None and len(read_paths) < 6:
+                    next_file = next((path for path in observed_files
+                                      if path.startswith("src/") and path not in read_paths
+                                      and Path(path).suffix.casefold() in {".py", ".md", ".toml", ".yaml", ".yml"}
+                                      and path not in {"__init__.py"}), None)
+                if next_file is not None:
+                    tool = "read_file"
+                    arguments = {"path": next_file}
+                elif tool in {"list_files", "read_file"}:
+                    listed_directories = {
+                        str(action.get("arguments", {}).get("path", ""))
+                        for action in actions
+                        if action.get("tool") == "list_files" and action.get("ok")
+                    }
+                    next_directory = next((path for path in ("src", "source", "app", "lib")
+                                           if path in observed_files and path not in listed_directories), None)
+                    if next_directory is None and sum(path.startswith("src/") for path in listed_directories) < 4:
+                        next_directory = next((path for path in observed_files
+                                               if path.startswith("src/")
+                                               if path not in listed_directories
+                                               and not Path(path).name.startswith(".")
+                                               and not Path(path).suffix), None)
+                    if next_directory is not None:
+                        tool = "list_files"
+                        arguments = {"path": next_directory}
+                fingerprint = json.dumps([tool, arguments], sort_keys=True, ensure_ascii=True)
+                repeated_request = fingerprint in tool_results
             executed = False
             if repeated_request:
                 previous_ok, previous_output = tool_results[fingerprint]

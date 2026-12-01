@@ -93,7 +93,7 @@ def test_director_stops_after_bounded_invalid_plan_retries():
 def test_director_invalid_plan_fallback_keeps_analysis_read_only():
     class InvalidModel:
         def complete(self, system, prompt):
-            return json.dumps({"tasks": []})
+            pytest.fail("Read-only analysis planning must not require model-generated task JSON")
 
     director = Director(InvalidModel())
     objective = "Cari tahu kenapa model saham tetap tidak aktif"
@@ -102,7 +102,7 @@ def test_director_invalid_plan_fallback_keeps_analysis_read_only():
     assert len(tasks) == 1
     assert tasks[0].role == "software_architect"
     assert objective in tasks[0].description
-    assert director.last_plan_fallback == "Director must return between one and five tasks"
+    assert director.last_plan_fallback is None
 
 
 @pytest.mark.parametrize("objective", [
@@ -126,6 +126,7 @@ def test_director_detects_analysis_only_and_enforces_architect_role(objective):
     assert tasks[0].role == "software_architect"
     assert "READ-ONLY ANALYSIS" in tasks[0].description
     assert "Do not edit/write files" in tasks[0].description
+    assert "Planner notes" not in tasks[0].description
 
 
 def test_director_keeps_explicit_implementation_request_writable():

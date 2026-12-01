@@ -4,55 +4,25 @@ import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import pytest
-
 from workforce.agent import EmployeeAgent
 from workforce.director import Director
 from workforce.employees import EMPLOYEES
 from workforce.schemas import Task
 
 
-def test_director_prompt_preserves_scope_and_explains_zero_based_dependencies():
+def test_read_only_director_plan_is_deterministic_and_preserves_objective():
     model = Mock(spec=["complete"])
-    model.complete.return_value = json.dumps({"tasks": [
-        {"title": "Inspect", "description": "Inspect calculator; do not modify it",
-         "role": "software_architect", "depends_on": []},
-        {"title": "Report", "description": "Report addition defect; do not modify calculator",
-         "role": "code_reviewer", "depends_on": [0]},
-    ]})
     objective = "Inspect the synthetic calculator for an addition defect; do not modify it."
 
     tasks = Director(model).plan(objective)
 
-    system, prompt = model.complete.call_args.args
-    assert "valid JSON" in system and "do not claim work was done" in system
-    assert "read-only analysis task" in prompt
-    assert "0-indexed" in prompt and "only to earlier tasks" in prompt
-    assert "task 0 has []" in prompt and "task 1 may have [0]" in prompt
-    assert "task 2 may have [0,1]" in prompt and "independent tasks" in prompt
-    assert "target, scope and safety constraints" in prompt
-    assert "repeat explicit restrictions in each task description" in prompt
-    assert "never add changes" in prompt and objective in prompt
-    assert all(role in prompt for role in EMPLOYEES if role != "director")
+    model.complete.assert_not_called()
     assert len(tasks) == 1
     assert tasks[0].role == "software_architect"
     assert tasks[0].dependencies == []
-
-
-@pytest.mark.parametrize("items", [
-    [{"title": "Bad", "description": "x", "role": "qa_engineer", "depends_on": [1]}],
-    [{"title": "Bad", "description": "x", "role": "director", "depends_on": []}],
-    [{"title": "Bad", "description": "x", "role": "qa_engineer", "depends_on": []}] * 6,
-])
-def test_director_prompt_does_not_replace_plan_validation(items):
-    model = Mock(spec=["complete"])
-    model.complete.return_value = json.dumps({"tasks": items})
-    director = Director(model)
-    tasks = director.plan("Inspect only; do not modify")
-    assert len(tasks) == 1
-    assert tasks[0].role == "software_architect"
-    assert "Inspect only; do not modify" in tasks[0].description
-    assert director.last_plan_fallback
+    assert objective in tasks[0].description
+    assert "READ-ONLY ANALYSIS" in tasks[0].description
+    assert "Planner notes" not in tasks[0].description
 
 
 def test_director_collapses_five_analysis_tasks_into_one_read_only_task():
